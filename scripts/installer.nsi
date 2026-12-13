@@ -3,7 +3,7 @@ Unicode True
 
 !define PRODUCT_NAME "mDm Media Download Manager"
 !define PRODUCT_SHORT_NAME "mDm"
-!define PRODUCT_VERSION "0.1.0-alpha.3"
+!define PRODUCT_VERSION "0.1.0-alpha.4"
 !define PRODUCT_PUBLISHER "mDm Project"
 !define PRODUCT_WEB_SITE "https://github.com/habitual69/mdm"
 !define MAIN_EXE "mDm Media Download Manager.exe"
@@ -86,26 +86,22 @@ FunctionEnd
 ; Helper function to check and update yt-dlp and aria2c if network is available
 ; ---------------------------------------------------------------------------
 Function UpdateEnginesIfOnline
-    DetailPrint "Checking network connectivity for engine updates..."
-    ; Quick network probe (1 packet, 1500ms max timeout)
-    nsExec::Exec 'ping -n 1 -w 1500 1.1.1.1'
-    Pop $0
-    ${If} $0 == 0
-        DetailPrint "Network available. Checking for yt-dlp updates..."
-        ${If} ${FileExists} "$INSTDIR\bin\yt-dlp.exe"
-            nsExec::Exec '"$INSTDIR\bin\yt-dlp.exe" -U'
-            Pop $1
-            DetailPrint "yt-dlp update check completed ($1)."
-        ${EndIf}
+    DetailPrint "Checking for yt-dlp updates..."
+    ${If} ${FileExists} "$INSTDIR\bin\mdm.exe"
+        nsExec::ExecToLog '"$INSTDIR\bin\mdm.exe" setup --force --only yt-dlp'
+        Pop $1
+        DetailPrint "yt-dlp update check completed (exit $1)."
+    ${ElseIf} ${FileExists} "$INSTDIR\bin\yt-dlp.exe"
+        nsExec::ExecToLog '"$INSTDIR\bin\yt-dlp.exe" -U'
+        Pop $1
+        DetailPrint "yt-dlp update check completed (exit $1)."
+    ${EndIf}
 
-        DetailPrint "Checking for aria2c updates..."
-        ${If} ${FileExists} "$INSTDIR\bin\mdm.exe"
-            nsExec::Exec '"$INSTDIR\bin\mdm.exe" setup --force --only aria2c'
-            Pop $2
-            DetailPrint "aria2c update check completed ($2)."
-        ${EndIf}
-    ${Else}
-        DetailPrint "No internet connectivity detected. Offline bundled binaries preserved."
+    DetailPrint "Checking for aria2c updates..."
+    ${If} ${FileExists} "$INSTDIR\bin\mdm.exe"
+        nsExec::ExecToLog '"$INSTDIR\bin\mdm.exe" setup --force --only aria2c'
+        Pop $2
+        DetailPrint "aria2c update check completed (exit $2)."
     ${EndIf}
 FunctionEnd
 

@@ -1,4 +1,5 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use async_trait::async_trait;
 use tokio_util::sync::CancellationToken;
@@ -138,46 +139,88 @@ fn candidates(name: &str, extra: Option<&[PathBuf]>, include_path: bool) -> Vec<
     out
 }
 
+static PERM_PROBE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Check whether `dir` exists and is writable by the current user without racing.
+pub fn is_dir_writable(dir: &Path) -> bool {
+    if !dir.is_dir() {
+        return false;
+    }
+    let seq = PERM_PROBE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let test_file = dir.join(format!(".mdm_perm_{}_{}", std::process::id(), seq));
+    if std::fs::write(&test_file, b"").is_ok() {
+        let _ = std::fs::remove_file(&test_file);
+        return true;
+    }
+    false
+}
+
 /// Locate an engine binary:
-/// 1. Application-bundled directories (exe_dir, exe_dir/bin, exe_dir/resources/bin, exe_dir/resources)
-/// 2. Explicit `extra` dirs (cfg.bin_dir)
-/// 3. Application data bin dir (~data/mdm/bin or %APPDATA%/mdm/bin)
-/// 4. System PATH as fallback only.
+/// 1. Explicit `extra` dirs (`cfg.bin_dir`)
+/// 2. Writable application `bin` dir (when installed into a user-writable dir)
+/// 3. Application data bin dir (`~/.local/share/mdm/bin` or `%APPDATA%/mdm/bin`)
+/// 4. Bundled directories relative to the executable & dev workspace roots
+/// 5. System `PATH` as fallback only.
 pub fn find_bin(name: &str, extra: Option<&[PathBuf]>) -> Option<PathBuf> {
     let mut dirs: Vec<PathBuf> = Vec::new();
+    let data_bin = crate::config::data_dir().join("bin");
 
-    // 1. Check bundled directories relative to the running executable
+    // 1. Add extra dirs from config (cfg.bin_dir)
+    if let Some(list) = extra {
+        dirs.extend(list.iter().cloned());
+    }
+
+    let mut bundled_dirs: Vec<PathBuf> = Vec::new();
+    let mut writable_app_bin: Option<PathBuf> = None;
+
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            dirs.push(dir.to_path_buf());
-            dirs.push(dir.join("bin"));
-            dirs.push(dir.join("resources").join("bin"));
-            dirs.push(dir.join("resources"));
+            let app_bin = if dir.file_name().and_then(|n| n.to_str()) == Some("bin") {
+                dir.to_path_buf()
+            } else {
+                dir.join("bin")
+            };
+            if is_dir_writable(&app_bin) {
+                writable_app_bin = Some(app_bin);
+            }
+
+            bundled_dirs.push(dir.to_path_buf());
+            bundled_dirs.push(dir.join("bin"));
+            bundled_dirs.push(dir.join("resources").join("bin"));
+            bundled_dirs.push(dir.join("resources"));
             // If running in development (target/debug or target/release), also inspect workspace roots
             if let Some(target_dir) = dir.parent() {
                 if let Some(ws_root) = target_dir.parent() {
-                    dirs.push(ws_root.join("bin"));
-                    dirs.push(ws_root.join("mdm-app").join("src-tauri").join("bin"));
-                    dirs.push(ws_root.join("crates").join("mdm-bins").join("bin"));
+                    bundled_dirs.push(ws_root.join("bin"));
+                    bundled_dirs.push(ws_root.join("mdm-app").join("src-tauri").join("bin"));
+                    bundled_dirs.push(ws_root.join("crates").join("mdm-bins").join("bin"));
                 }
             }
         }
     }
 
-    // 2. Add extra dirs from config (cfg.bin_dir)
-    if let Some(list) = extra {
-        dirs.extend(list.iter().cloned());
+    // 2. If app bin dir is writable (effective_bin_dir updates go there), check it first
+    if let Some(app_bin) = writable_app_bin {
+        dirs.push(app_bin);
     }
 
     // 3. User data directory (~/.local/share/mdm/bin or %APPDATA%/mdm/bin)
-    dirs.push(crate::config::data_dir().join("bin"));
+    //    Checked before read-only bundled dirs so user/auto-updates override bundled binaries.
+    dirs.push(data_bin);
+
+    // 4. Bundled & workspace fallback directories
+    for d in bundled_dirs {
+        if !dirs.contains(&d) {
+            dirs.push(d);
+        }
+    }
 
     // Check application-managed and bundled directories first (NO system PATH)
     if let Some(found) = candidates(name, Some(&dirs), false).into_iter().next() {
         return Some(found);
     }
 
-    // 4. Fallback to system PATH only if no bundled or user-installed binary was found
+    // 5. Fallback to system PATH only if no bundled or user-installed binary was found
     candidates(name, None, true).into_iter().next()
 }
 
@@ -248,4 +291,42 @@ pub fn bin_path(name: &str, cfg: &Config) -> Result<PathBuf> {
             cfg.bin_dir.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "any bin_dir".into())
         ),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn writable_dir_probe_works_and_cleans_up() {
+        let dir = std::env::temp_dir().join(format!("mdm_writable_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!is_dir_writable(&dir));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(is_dir_writable(&dir));
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bin_path_prefers_configured_extra_dir() {
+        let dir = std::env::temp_dir().join(format!("mdm_findbin_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let bin_name = if cfg!(windows) { "yt-dlp.exe" } else { "yt-dlp" };
+        let fake = dir.join(bin_name);
+        std::fs::write(&fake, b"stub").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&fake).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&fake, perms).unwrap();
+        }
+        let mut cfg = Config::default();
+        cfg.bin_dir = Some(dir.clone());
+        let resolved = bin_path("yt-dlp", &cfg).unwrap();
+        assert_eq!(resolved, fake);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

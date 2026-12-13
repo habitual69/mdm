@@ -817,6 +817,16 @@
               <input id="set-aria2-tracker" type="text" spellcheck="false" placeholder="udp://tracker.opentrackr.org:1337/announce, http://tracker.openbittorrent.com:80/announce">
               <small class="field-note">Extra announce tracker URLs (comma-separated). Sent to aria2c (<code>--bt-tracker</code>) to boost peer discovery &amp; download speeds.</small>
             </label>
+
+            <div class="update-banner">
+              <div class="update-info">
+                <b>aria2c Engine <span class="badge" id="aria2-version-text">Checking...</span></b>
+                <small id="aria2-update-status">Multi-connection HTTP &amp; BitTorrent transfer engine.</small>
+              </div>
+              <div class="update-actions">
+                <button type="button" class="btn-secondary" id="btn-update-aria2">Check &amp; Update</button>
+              </div>
+            </div>
           </div>
 
           <!-- Card 4: yt-dlp Engine -->
@@ -894,6 +904,37 @@
                 </div>
                 <small class="field-note">Parallel chunks yt-dlp's downloader fetches.</small>
               </label>
+
+              <label class="field">
+                <span class="field-label">yt-dlp release channel</span>
+                <select id="set-ytdlp-channel">
+                  <option value="stable">Stable (Recommended)</option>
+                  <option value="nightly">Nightly (Latest extractor fixes)</option>
+                </select>
+                <small class="field-note">Source repository used when checking or updating yt-dlp.</small>
+              </label>
+            </div>
+
+            <div class="toggle-group" style="margin-top: 12px;">
+              <label class="toggle-row">
+                <div class="toggle-meta">
+                  <span class="toggle-title">Auto-update yt-dlp on startup</span>
+                  <small class="field-note">Automatically check GitHub and update yt-dlp in the background when mDm starts.</small>
+                </div>
+                <input type="checkbox" id="set-ytdlp-auto-update" class="toggle-input">
+                <span class="toggle-slider"></span>
+              </label>
+            </div>
+
+            <div class="update-banner">
+              <div class="update-info">
+                <b>yt-dlp Engine <span class="badge" id="ytdlp-version-text">Checking...</span></b>
+                <small id="ytdlp-update-status">Keep yt-dlp up to date for YouTube and 1,000+ streaming sites.</small>
+              </div>
+              <div class="update-actions">
+                <button type="button" class="btn-secondary" id="btn-check-ytdlp">Check</button>
+                <button type="button" class="btn-secondary" id="btn-update-ytdlp">Update yt-dlp</button>
+              </div>
             </div>
           </div>
 
@@ -1083,7 +1124,7 @@
             <div class="about-title-row">
               <h1 class="about-title">mDm</h1>
               <span class="about-tag">Media Download Manager</span>
-              <span class="about-badge">v0.1.0-alpha.3</span>
+              <span class="about-badge">v0.1.0-alpha.4</span>
             </div>
             <p class="about-lead">
               A high-performance, open-source download accelerator and stream extractor engineered with Rust, aria2, yt-dlp, and Tauri.

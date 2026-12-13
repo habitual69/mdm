@@ -101,6 +101,109 @@ pub fn chmod_x(_p: &Path) -> Result<(), Error> {
     Ok(())
 }
 
+/// Write `bytes` to `target` atomically via a same-directory staging file.
+/// On Windows, an in-use target executable cannot be overwritten directly,
+/// so we rename it to a `.old` backup first before swapping the new binary in.
+pub fn atomic_write_bin(bytes: &[u8], target: &Path) -> Result<(), Error> {
+    let parent = target
+        .parent()
+        .ok_or_else(|| Error::Engine(format!("invalid binary path: {}", target.display())))?;
+    std::fs::create_dir_all(parent)?;
+
+    let file_name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("bin");
+    let staging = parent.join(format!(".{file_name}.new.{}", std::process::id()));
+    std::fs::write(&staging, bytes)?;
+    if let Err(e) = chmod_x(&staging) {
+        let _ = std::fs::remove_file(&staging);
+        return Err(e);
+    }
+
+    swap_staging_into_target(&staging, target)
+}
+
+/// Move an extracted binary from `src` into `target` atomically via staging.
+pub fn atomic_move_bin(src: &Path, target: &Path) -> Result<(), Error> {
+    let parent = target
+        .parent()
+        .ok_or_else(|| Error::Engine(format!("invalid binary path: {}", target.display())))?;
+    std::fs::create_dir_all(parent)?;
+
+    let file_name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("bin");
+    let staging = parent.join(format!(".{file_name}.new.{}", std::process::id()));
+    if std::fs::rename(src, &staging).is_err() {
+        std::fs::copy(src, &staging)?;
+        let _ = std::fs::remove_file(src);
+    }
+    if let Err(e) = chmod_x(&staging) {
+        let _ = std::fs::remove_file(&staging);
+        return Err(e);
+    }
+
+    swap_staging_into_target(&staging, target)
+}
+
+fn swap_staging_into_target(staging: &Path, target: &Path) -> Result<(), Error> {
+    #[cfg(windows)]
+    {
+        if target.exists() {
+            let file_name = target
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("bin");
+            let backup = target
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .join(format!("{file_name}.old"));
+            let _ = std::fs::remove_file(&backup);
+            if let Err(e) = std::fs::rename(target, &backup) {
+                let _ = std::fs::remove_file(staging);
+                return Err(Error::Engine(format!(
+                    "cannot replace {}: {e}",
+                    target.display()
+                )));
+            }
+            if let Err(e) = std::fs::rename(staging, target) {
+                // Restore backup if moving new binary into place failed.
+                let _ = std::fs::rename(&backup, target);
+                let _ = std::fs::remove_file(staging);
+                return Err(Error::Engine(format!(
+                    "cannot install {}: {e}",
+                    target.display()
+                )));
+            }
+            let _ = std::fs::remove_file(&backup);
+            return Ok(());
+        }
+    }
+
+    if let Err(e) = std::fs::rename(staging, target) {
+        let _ = std::fs::remove_file(staging);
+        return Err(Error::Engine(format!(
+            "cannot install {}: {e}",
+            target.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Extract a release tag name from a GitHub `/releases/tag/<TAG>` URL.
+pub fn parse_release_tag_from_url(url: &str) -> Option<String> {
+    let trimmed = url.trim().trim_end_matches('/');
+    let (_, tag) = trimmed.rsplit_once("/releases/tag/")?;
+    let tag = tag.split(['?', '#']).next().unwrap_or(tag).trim();
+    if tag.is_empty() {
+        None
+    } else {
+        Some(tag.to_string())
+    }
+}
+
 /// Extract a .tar / .tar.gz / .tar.bz2 / .tar.xz archive.
 pub fn extract_tar(archive: &Path, dest: &Path) -> Result<(), Error> {
     let file = std::fs::File::open(archive)?;

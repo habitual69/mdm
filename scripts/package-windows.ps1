@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     Builds, bundles, and packages the complete self-contained mDm Windows distribution and NSIS installer.
 .DESCRIPTION
@@ -225,7 +225,7 @@ if (Test-Path $ExtSourceDir) {
 
 # 4. Create Portable ZIP distribution
 Write-Host "[4/5] Creating Portable ZIP package..." -ForegroundColor Yellow
-$ZipPath = Join-Path $DistDir "mDm_Portable_0.1.0-alpha.3_x64.zip"
+$ZipPath = Join-Path $DistDir "mDm_Portable_0.1.0-alpha.4_x64.zip"
 if (Test-Path $ZipPath) { Remove-Item -Force $ZipPath }
 Compress-Archive -Path "$PackageDir\*" -DestinationPath $ZipPath -CompressionLevel Optimal
 $zipSizeMB = [math]::Round((Get-Item $ZipPath).Length / 1MB, 2)
@@ -239,12 +239,14 @@ $MakeNsis = if ($cmd) { $cmd.Source } else { $null }
 if (-not $MakeNsis) {
     $StandardNsisPaths = @(
         "$HOME\AppData\Local\nsis-3.13\makensis.exe",
+        "$env:LOCALAPPDATA\tauri\NSIS-3.13\makensis.exe",
+        "$HOME\AppData\Local\tauri\NSIS-3.13\makensis.exe",
         "${env:ProgramFiles}\NSIS\makensis.exe",
         "${env:ProgramFiles(x86)}\NSIS\makensis.exe",
         "$RootDir\tools\nsis\makensis.exe"
     )
     foreach ($p in $StandardNsisPaths) {
-        if (Test-Path $p) {
+        if (Test-Path $p -ErrorAction SilentlyContinue) {
             $MakeNsis = $p
             break
         }
@@ -263,7 +265,7 @@ if ($MakeNsis) {
     } finally {
         Pop-Location
     }
-    $InstallerExe = Join-Path $DistDir "mDm_Setup_0.1.0-alpha.3_x64.exe"
+    $InstallerExe = Join-Path $DistDir "mDm_Setup_0.1.0-alpha.4_x64.exe"
     if (Test-Path $InstallerExe) {
         $instSizeMB = [math]::Round((Get-Item $InstallerExe).Length / 1MB, 2)
         Write-Host "  -> Successfully generated installer: $InstallerExe ($instSizeMB MB)" -ForegroundColor Green

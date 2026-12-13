@@ -1545,6 +1545,12 @@ async function loadSettings() {
     $("set-ytdlp-audio").value = cfg.ytdlp_audio_format || "mp3";
     $("set-ytdlp-frags").value = cfg.ytdlp_fragments ?? 4;
     $("set-ytdlp-embed-subs").checked = !!cfg.ytdlp_embed_subs;
+    if ($("set-ytdlp-channel")) {
+      $("set-ytdlp-channel").value = cfg.ytdlp_update_channel || "stable";
+    }
+    if ($("set-ytdlp-auto-update")) {
+      $("set-ytdlp-auto-update").checked = cfg.ytdlp_auto_update !== false;
+    }
     if ($("set-notifications-enabled")) {
       $("set-notifications-enabled").checked = cfg.notifications_enabled !== false;
     }
@@ -1610,6 +1616,8 @@ $("settings-form").addEventListener("submit", async (e) => {
     ytdlp_audio_format: $("set-ytdlp-audio").value,
     ytdlp_fragments: Number($("set-ytdlp-frags").value) || undefined,
     ytdlp_embed_subs: $("set-ytdlp-embed-subs").checked,
+    ytdlp_auto_update: $("set-ytdlp-auto-update") ? $("set-ytdlp-auto-update").checked : true,
+    ytdlp_update_channel: $("set-ytdlp-channel")?.value || "stable",
     theme: $("set-theme")?.value || "dark",
     accent_color: $("set-accent-color")?.value || "#e8934a",
     widget_shape: $("set-widget-shape")?.value || "pill",
@@ -1863,17 +1871,107 @@ async function loadBinsStatus() {
       if (b.name === "aria2c") {
         const verEl = $("aria2-version-text");
         if (verEl) {
-          verEl.textContent = b.version || "Installed";
+          verEl.textContent = b.version || (b.action === "Skipped" ? "Missing" : "Installed");
         }
       } else if (b.name === "yt-dlp") {
         const verEl = $("ytdlp-version-text");
         if (verEl) {
-          verEl.textContent = b.version || "Installed";
+          verEl.textContent = b.version || (b.action === "Skipped" ? "Missing" : "Installed");
         }
       }
     }
+    await loadYtdlpUpdateStatus();
   } catch (err) {
     console.warn("cannot load bins status:", err);
+  }
+}
+
+async function loadYtdlpUpdateStatus() {
+  try {
+    const res = await fetch("/api/bins/ytdlp-status");
+    if (!res.ok) return;
+    const st = await res.json();
+    const verEl = $("ytdlp-version-text");
+    const statusEl = $("ytdlp-update-status");
+    if (verEl && st.current_version) {
+      verEl.textContent = st.current_version;
+    }
+    if (statusEl && st.last_message) {
+      statusEl.style.color = st.last_error ? "#ef4444" : st.auto_updated || st.update_available ? "var(--accent)" : "var(--muted)";
+      statusEl.textContent = st.last_message;
+    }
+  } catch (err) {
+    console.warn("cannot load yt-dlp update status:", err);
+  }
+}
+
+async function syncYtdlpChannelIfChanged() {
+  const chEl = $("set-ytdlp-channel");
+  if (!chEl || !cfgCache) return;
+  const chosen = chEl.value || "stable";
+  if (chosen !== (cfgCache.ytdlp_update_channel || "stable")) {
+    const res = await fetch("/api/config", {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ ytdlp_update_channel: chosen }),
+    });
+    if (res.ok) {
+      cfgCache = await res.json();
+    }
+  }
+}
+
+async function checkYtdlpUpdate() {
+  const btn = $("btn-check-ytdlp");
+  const status = $("ytdlp-update-status");
+  const ver = $("ytdlp-version-text");
+  if (!btn) return;
+
+  btn.disabled = true;
+  const originalText = btn.textContent;
+  btn.textContent = "Checking...";
+  if (status) {
+    status.style.color = "var(--muted)";
+    status.textContent = "Checking GitHub for yt-dlp updates...";
+  }
+
+  try {
+    await syncYtdlpChannelIfChanged();
+    const res = await fetch("/api/bins/check", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name: "yt-dlp" }),
+    });
+    const data = await res.json();
+    if (ver && data.current_version) {
+      ver.textContent = data.current_version;
+    }
+    if (data.ok) {
+      if (status) {
+        status.style.color = data.update_available ? "var(--accent)" : "var(--muted)";
+        status.textContent = data.message || "Check complete.";
+      }
+      if (data.update_available) {
+        notice(data.message || "A newer yt-dlp release is available.");
+      } else {
+        notice(data.message || "yt-dlp is up to date.");
+      }
+    } else {
+      if (status) {
+        status.style.color = "#ef4444";
+        status.textContent = data.message || "Update check failed.";
+      }
+      notice(data.message || "Failed to check yt-dlp updates", true);
+    }
+  } catch (err) {
+    if (status) {
+      status.style.color = "#ef4444";
+      status.textContent = `Network error: ${err.message}.`;
+    }
+    notice(`Network error checking yt-dlp: ${err.message}`, true);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = originalText;
   }
 }
 
@@ -1892,6 +1990,9 @@ async function triggerBinUpdate(name, btnId, statusId, verId) {
   }
 
   try {
+    if (name === "yt-dlp") {
+      await syncYtdlpChannelIfChanged();
+    }
     const res = await fetch("/api/bins/update", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -1900,7 +2001,7 @@ async function triggerBinUpdate(name, btnId, statusId, verId) {
     const data = await res.json();
     if (data.ok) {
       if (status) {
-        status.style.color = "var(--accent)";
+        status.style.color = data.already_ok ? "var(--muted)" : "var(--accent)";
         status.textContent = data.message || `Successfully updated ${name}!`;
       }
       if (ver && data.version) {
@@ -1928,6 +2029,10 @@ async function triggerBinUpdate(name, btnId, statusId, verId) {
 
 $("btn-update-aria2")?.addEventListener("click", () => {
   triggerBinUpdate("aria2c", "btn-update-aria2", "aria2-update-status", "aria2-version-text");
+});
+
+$("btn-check-ytdlp")?.addEventListener("click", () => {
+  checkYtdlpUpdate();
 });
 
 $("btn-update-ytdlp")?.addEventListener("click", () => {

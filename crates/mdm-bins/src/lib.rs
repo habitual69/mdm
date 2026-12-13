@@ -29,7 +29,46 @@ pub struct BinStatus {
     pub action: BinAction,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct UpdateCheckInfo {
+    pub name: &'static str,
+    pub channel: String,
+    pub current_version: Option<String>,
+    pub latest_version: Option<String>,
+    pub update_available: bool,
+    pub path: Option<String>,
+    pub error: Option<String>,
+}
+
+struct ReleaseAsset {
+    tag: String,
+    asset_url: String,
+    sums_url: Option<String>,
+}
+
+enum InstallOutcome {
+    AlreadyOk { path: PathBuf, version: String },
+    Installed { path: PathBuf, version: String, sha_ok: Option<bool> },
+}
+
 const ENGINES: [&str; 3] = ["yt-dlp", "aria2c", "ffmpeg"];
+
+pub fn ytdlp_repo_for_channel(channel: &str) -> (&'static str, &'static str) {
+    if channel.trim().eq_ignore_ascii_case("nightly") {
+        ("nightly", "yt-dlp/yt-dlp-nightly-builds")
+    } else {
+        ("stable", "yt-dlp/yt-dlp")
+    }
+}
+
+fn ytdlp_asset_name() -> &'static str {
+    #[cfg(target_os = "windows")]
+    { "yt-dlp.exe" }
+    #[cfg(target_os = "macos")]
+    { "yt-dlp_macos" }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    { "yt-dlp_linux" }
+}
 
 impl Installer {
     pub fn effective_bin_dir(cfg: &Config) -> PathBuf {
@@ -44,12 +83,8 @@ impl Installer {
                 } else {
                     parent.join("bin")
                 };
-                if candidate.is_dir() {
-                    let test_file = candidate.join(".perm_test");
-                    if std::fs::write(&test_file, b"").is_ok() {
-                        let _ = std::fs::remove_file(&test_file);
-                        return candidate;
-                    }
+                if mdm_core::is_dir_writable(&candidate) {
+                    return candidate;
                 }
             }
         }
@@ -63,7 +98,8 @@ impl Installer {
             bin_dir,
             http: reqwest::Client::builder()
                 .user_agent("mdm-installer/0.1.0")
-                .timeout(std::time::Duration::from_secs(20))
+                .connect_timeout(std::time::Duration::from_secs(15))
+                .timeout(std::time::Duration::from_secs(180))
                 .build()
                 .unwrap_or_default(),
         }
@@ -108,17 +144,32 @@ impl Installer {
         out
     }
 
-    /// Force-install one binary into the bin dir.
+    /// Force-install or update one binary into the bin dir.
     pub async fn install(&self, name: &str) -> BinStatus {
+        let cfg = Config::default();
+        self.install_with_cfg(name, &cfg).await
+    }
+
+    /// Install or update one binary using settings from `cfg` (e.g. update channel).
+    pub async fn install_with_cfg(&self, name: &str, cfg: &Config) -> BinStatus {
         let res = match name {
-            "yt-dlp" => self.install_ytdlp().await,
-            "ffmpeg" => self.install_ffmpeg().await,
+            "yt-dlp" => self.install_ytdlp(cfg).await,
+            "ffmpeg" => self.install_ffmpeg().await.map(|(path, version, sha_ok)| {
+                InstallOutcome::Installed { path, version, sha_ok }
+            }),
             "aria2c" => self.install_aria2().await,
             other => Err(Error::Engine(format!("unknown engine '{other}'"))),
         };
         let status_name = ENGINES.iter().find(|e| **e == name).copied().unwrap_or("?");
         match res {
-            Ok((path, version, sha_ok)) => BinStatus {
+            Ok(InstallOutcome::AlreadyOk { path, version }) => BinStatus {
+                name: status_name,
+                action: BinAction::AlreadyOk {
+                    path: path.display().to_string(),
+                    version,
+                },
+            },
+            Ok(InstallOutcome::Installed { path, version, sha_ok }) => BinStatus {
                 name: status_name,
                 action: BinAction::Installed {
                     path: path.display().to_string(),
@@ -133,7 +184,52 @@ impl Installer {
         }
     }
 
-    /// Download, sha-verify (when wanted), write, chmod.
+    /// Check whether a newer yt-dlp release is available without downloading it.
+    pub async fn check_ytdlp_update(&self, cfg: &Config) -> UpdateCheckInfo {
+        let (channel, repo) = ytdlp_repo_for_channel(&cfg.ytdlp_update_channel);
+        let current_path = bin_path("yt-dlp", cfg).ok();
+        let current_version = match current_path.as_ref() {
+            Some(p) => {
+                let v = util::run_version(p).await;
+                if v.is_empty() { None } else { Some(v) }
+            }
+            None => None,
+        };
+
+        match self.fetch_ytdlp_release(repo, ytdlp_asset_name()).await {
+            Ok(rel) => {
+                let update_available = match current_version.as_deref() {
+                    Some(cur) => cur.trim() != rel.tag.trim(),
+                    None => true,
+                };
+                UpdateCheckInfo {
+                    name: "yt-dlp",
+                    channel: channel.to_string(),
+                    current_version,
+                    latest_version: Some(rel.tag),
+                    update_available,
+                    path: current_path.map(|p| p.display().to_string()),
+                    error: None,
+                }
+            }
+            Err(e) => UpdateCheckInfo {
+                name: "yt-dlp",
+                channel: channel.to_string(),
+                current_version,
+                latest_version: None,
+                update_available: false,
+                path: current_path.map(|p| p.display().to_string()),
+                error: Some(e.to_string()),
+            },
+        }
+    }
+
+    /// Update yt-dlp using the configured release channel, returning AlreadyOk if current.
+    pub async fn update_ytdlp(&self, cfg: &Config) -> BinStatus {
+        self.install_with_cfg("yt-dlp", cfg).await
+    }
+
+    /// Download, sha-verify (when wanted), atomically swap into place.
     async fn fetch_bin(
         &self,
         url: &str,
@@ -151,95 +247,101 @@ impl Installer {
             }
             sha_ok = Some(true);
         }
-        std::fs::write(target, &bytes)?;
-        util::chmod_x(target)?;
+        util::atomic_write_bin(&bytes, target)?;
         Ok(sha_ok)
     }
 
     // --- yt-dlp ------------------------------------------------------------
 
-    async fn install_ytdlp(&self) -> Result<(PathBuf, String, Option<bool>)> {
-        let bin_name = if cfg!(windows) { "yt-dlp.exe" } else { "yt-dlp" };
-        let target = self.bin_dir.join(bin_name);
-
-        // If target or existing yt-dlp exists, try yt-dlp -U first for fast atomic update
-        let candidate = if target.is_file() {
-            Some(target.clone())
-        } else {
-            mdm_core::find_bin("yt-dlp", Some(&[self.bin_dir.clone()]))
-        };
-
-        if let Some(ref p) = candidate {
-            let mut cmd = tokio::process::Command::new(p);
-            cmd.arg("-U");
-            #[cfg(windows)]
-            {
-                cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-            }
-            if let Ok(out) = cmd.output().await {
-                let stdout = String::from_utf8_lossy(&out.stdout);
-                let stderr = String::from_utf8_lossy(&out.stderr);
-                let combined = format!("{stdout} {stderr}");
-                if out.status.success() || combined.contains("up to date") || combined.contains("Updated yt-dlp") {
-                    let version = util::run_version(p).await;
-                    if !version.is_empty() {
-                        return Ok((p.clone(), version, None));
+    async fn fetch_ytdlp_release(&self, repo: &str, asset_name: &str) -> Result<ReleaseAsset> {
+        let api_url = format!("https://api.github.com/repos/{repo}/releases/latest");
+        if let Ok(rel) = self.http.get(&api_url).send().await {
+            if rel.status().is_success() {
+                if let Ok(v) = rel.json::<serde_json::Value>().await {
+                    if let Some(tag) = v.get("tag_name").and_then(|t| t.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+                        let mut asset_url = None;
+                        let mut sums_url = None;
+                        for a in v
+                            .get("assets")
+                            .and_then(|a| a.as_array())
+                            .map(|a| a.as_slice())
+                            .unwrap_or(&[])
+                        {
+                            let n = a.get("name").and_then(|n| n.as_str()).unwrap_or("");
+                            let u = a
+                                .get("browser_download_url")
+                                .and_then(|u| u.as_str())
+                                .unwrap_or("");
+                            if n == asset_name && !u.is_empty() {
+                                asset_url = Some(u.to_string());
+                            }
+                            if n == "SHA2-256SUMS" && !u.is_empty() {
+                                sums_url = Some(u.to_string());
+                            }
+                        }
+                        if let Some(asset_url) = asset_url {
+                            return Ok(ReleaseAsset {
+                                tag: tag.to_string(),
+                                asset_url,
+                                sums_url,
+                            });
+                        }
                     }
                 }
             }
         }
 
-        #[cfg(target_os = "windows")]
-        let asset_name = "yt-dlp.exe";
-        #[cfg(target_os = "macos")]
-        let asset_name = "yt-dlp_macos";
-        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-        let asset_name = "yt-dlp_linux";
-
-        let rel = self
+        // Fallback via standard GitHub /releases/latest redirect (avoids unauthenticated REST API rate limits).
+        let web_url = format!("https://github.com/{repo}/releases/latest");
+        let resp = self
             .http
-            .get("https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest")
+            .head(&web_url)
             .send()
             .await
-            .map_err(|e| Error::Engine(format!("github api: {e}")))?;
-        let v: serde_json::Value = rel
-            .json()
-            .await
-            .map_err(|e| Error::Engine(format!("release JSON: {e}")))?;
-        let tag = v
-            .get("tag_name")
-            .and_then(|t| t.as_str())
-            .ok_or_else(|| Error::Engine("release JSON missing tag_name".into()))?
-            .to_string();
+            .map_err(|e| Error::Engine(format!("github release lookup: {e}")))?;
+        if !resp.status().is_success() {
+            return Err(Error::Engine(format!(
+                "github release lookup: HTTP {}",
+                resp.status()
+            )));
+        }
+        let final_url = resp.url().as_str().to_string();
+        let tag = util::parse_release_tag_from_url(&final_url)
+            .ok_or_else(|| Error::Engine(format!("cannot parse release tag from {final_url}")))?;
 
-        let mut asset_url = None;
-        let mut sums_url = None;
-        for a in v
-            .get("assets")
-            .and_then(|a| a.as_array())
-            .map(|a| a.as_slice())
-            .unwrap_or(&[])
-        {
-            let n = a.get("name").and_then(|n| n.as_str()).unwrap_or("");
-            let u = a
-                .get("browser_download_url")
-                .and_then(|u| u.as_str())
-                .unwrap_or("");
-            if n == asset_name {
-                asset_url = Some(u.to_string());
-            }
-            if n == "SHA2-256SUMS" {
-                sums_url = Some(u.to_string());
+        Ok(ReleaseAsset {
+            tag: tag.clone(),
+            asset_url: format!("https://github.com/{repo}/releases/download/{tag}/{asset_name}"),
+            sums_url: Some(format!("https://github.com/{repo}/releases/download/{tag}/SHA2-256SUMS")),
+        })
+    }
+
+    async fn install_ytdlp(&self, cfg: &Config) -> Result<InstallOutcome> {
+        let bin_name = if cfg!(windows) { "yt-dlp.exe" } else { "yt-dlp" };
+        let target = self.bin_dir.join(bin_name);
+        let asset_name = ytdlp_asset_name();
+        let (_channel, repo) = ytdlp_repo_for_channel(&cfg.ytdlp_update_channel);
+
+        let release = self.fetch_ytdlp_release(repo, asset_name).await?;
+
+        // Check if target (or active yt-dlp binary) already matches the latest release tag.
+        let check_path = if target.is_file() {
+            Some(target.clone())
+        } else {
+            bin_path("yt-dlp", cfg).ok()
+        };
+        if let Some(ref p) = check_path {
+            let cur_ver = util::run_version(p).await;
+            if !cur_ver.is_empty() && cur_ver.trim() == release.tag.trim() {
+                return Ok(InstallOutcome::AlreadyOk {
+                    path: p.clone(),
+                    version: cur_ver,
+                });
             }
         }
-        let asset_url = asset_url
-            .ok_or_else(|| Error::Engine(format!("asset {asset_name} not found in {tag}")))?;
-        let target = self
-            .bin_dir
-            .join(if cfg!(windows) { "yt-dlp.exe" } else { "yt-dlp" });
 
-        let want: Option<String> = match sums_url {
-            Some(sums) => match util::fetch_text(&self.http, &sums).await {
+        let want: Option<String> = match release.sums_url {
+            Some(ref sums) => match util::fetch_text(&self.http, sums).await {
                 Ok(text) => util::sha_line(&text, asset_name),
                 Err(_) => None,
             },
@@ -247,13 +349,17 @@ impl Installer {
         };
 
         let sha_ok = self
-            .fetch_bin(&asset_url, &target, want.as_deref())
+            .fetch_bin(&release.asset_url, &target, want.as_deref())
             .await?;
         let version = util::run_version(&target).await;
         if version.is_empty() {
             return Err(Error::Engine("yt-dlp run-check failed after install".into()));
         }
-        Ok((target, version, sha_ok))
+        Ok(InstallOutcome::Installed {
+            path: target,
+            version,
+            sha_ok,
+        })
     }
 
     // --- ffmpeg ------------------------------------------------------------
@@ -330,7 +436,7 @@ impl Installer {
 
     // --- aria2 -------------------------------------------------------------
 
-    async fn install_aria2(&self) -> Result<(PathBuf, String, Option<bool>)> {
+    async fn install_aria2(&self) -> Result<InstallOutcome> {
         // Static official-style builds (no root); checksums unavailable, so
         // executability is verified with `aria2c --version` afterwards.
         //
@@ -371,6 +477,21 @@ impl Installer {
             .await
             .map_err(|e| Error::Engine(format!("release JSON: {e}")))?;
 
+        let bin_name = if cfg!(windows) { "aria2c.exe" } else { "aria2c" };
+        let target = self.bin_dir.join(bin_name);
+        if let Some(tag) = v.get("tag_name").and_then(|t| t.as_str()) {
+            let tag_ver = tag.strip_prefix("release-").unwrap_or(tag).trim();
+            if target.is_file() && !tag_ver.is_empty() {
+                let cur_ver = util::run_version(&target).await;
+                if !cur_ver.is_empty() && cur_ver.contains(tag_ver) {
+                    return Ok(InstallOutcome::AlreadyOk {
+                        path: target,
+                        version: cur_ver,
+                    });
+                }
+            }
+        }
+
         let asset = v
             .get("assets")
             .and_then(|a| a.as_array())
@@ -393,7 +514,6 @@ impl Installer {
         });
         std::fs::write(&tmp, &bytes)?;
 
-        let bin_name = if cfg!(windows) { "aria2c.exe" } else { "aria2c" };
         let workdir = std::env::temp_dir().join("mdm_aria2_extract");
         let _ = std::fs::remove_dir_all(&workdir);
         std::fs::create_dir_all(&workdir)?;
@@ -404,19 +524,18 @@ impl Installer {
         }
         let found = util::find_extracted(&workdir, bin_name)
             .ok_or_else(|| Error::Engine("aria2c binary not found".into()))?;
-        let target = self.bin_dir.join(bin_name);
-        std::fs::rename(&found, &target).unwrap_or_else(|_| {
-            let _ = std::fs::copy(&found, &target);
-            let _ = std::fs::remove_file(&found);
-        });
-        util::chmod_x(&target)?;
+        util::atomic_move_bin(&found, &target)?;
         let _ = std::fs::remove_file(&tmp);
         let _ = std::fs::remove_dir_all(&workdir);
         let version = util::run_version(&target).await;
         if version.is_empty() {
             return Err(Error::Engine("aria2c run-check failed after install".into()));
         }
-        Ok((target, version, None))
+        Ok(InstallOutcome::Installed {
+            path: target,
+            version,
+            sha_ok: None,
+        })
     }
 
     // --- shared zip path (windows/mac ffmpeg) ------------------------------
@@ -440,13 +559,50 @@ impl Installer {
         let found = util::find_extracted(&stage, inner_match.split('/').next_back().unwrap_or(""))
             .ok_or_else(|| Error::Engine(format!("{inner_match} not found in archive")))?;
         let target = self.bin_dir.join(target_name);
-        std::fs::rename(&found, &target).unwrap_or_else(|_| {
-            let _ = std::fs::copy(&found, &target);
-            let _ = std::fs::remove_file(&found);
-        });
-        util::chmod_x(&target)?;
+        util::atomic_move_bin(&found, &target)?;
         let _ = std::fs::remove_dir_all(&stage);
         let version = util::run_version(&target).await;
         Ok((target, version, None))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_release_tag_from_github_redirect() {
+        assert_eq!(
+            util::parse_release_tag_from_url("https://github.com/yt-dlp/yt-dlp/releases/tag/2026.12.01"),
+            Some("2026.12.01".to_string())
+        );
+        assert_eq!(
+            util::parse_release_tag_from_url("https://github.com/yt-dlp/yt-dlp-nightly-builds/releases/tag/2026.12.12.232912/"),
+            Some("2026.12.12.232912".to_string())
+        );
+        assert_eq!(util::parse_release_tag_from_url("https://github.com/yt-dlp/yt-dlp/releases/latest"), None);
+    }
+
+    #[test]
+    fn maps_channels_to_expected_repos() {
+        assert_eq!(ytdlp_repo_for_channel("stable"), ("stable", "yt-dlp/yt-dlp"));
+        assert_eq!(ytdlp_repo_for_channel("nightly"), ("nightly", "yt-dlp/yt-dlp-nightly-builds"));
+        assert_eq!(ytdlp_repo_for_channel("NIGHTLY"), ("nightly", "yt-dlp/yt-dlp-nightly-builds"));
+    }
+
+    #[test]
+    fn atomic_write_bin_replaces_existing_binary() {
+        let dir = std::env::temp_dir().join(format!("mdm_atomic_bin_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join(if cfg!(windows) { "yt-dlp.exe" } else { "yt-dlp" });
+
+        util::atomic_write_bin(b"v1", &target).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"v1");
+
+        util::atomic_write_bin(b"v2-updated", &target).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"v2-updated");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

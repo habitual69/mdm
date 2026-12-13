@@ -38,10 +38,26 @@ pub enum WindowAction {
     SetAutostart { enabled: bool },
 }
 
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct YtdlpUpdateState {
+    pub checking: bool,
+    pub updating: bool,
+    pub channel: String,
+    pub current_version: Option<String>,
+    pub latest_version: Option<String>,
+    pub update_available: bool,
+    pub path: Option<String>,
+    pub last_checked_at: Option<u64>,
+    pub last_message: Option<String>,
+    pub last_error: Option<String>,
+    pub auto_updated: bool,
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub queue: Arc<Queue>,
     pub window_tx: Option<tokio::sync::broadcast::Sender<WindowAction>>,
+    pub ytdlp_update: Arc<tokio::sync::RwLock<YtdlpUpdateState>>,
 }
 
 pub fn router(q: Arc<Queue>) -> Router {
@@ -51,6 +67,15 @@ pub fn router(q: Arc<Queue>) -> Router {
 pub fn router_with_window(
     q: Arc<Queue>,
     window_tx: Option<tokio::sync::broadcast::Sender<WindowAction>>,
+) -> Router {
+    let ytdlp_update = Arc::new(tokio::sync::RwLock::new(YtdlpUpdateState::default()));
+    router_with_state(q, window_tx, ytdlp_update)
+}
+
+fn router_with_state(
+    q: Arc<Queue>,
+    window_tx: Option<tokio::sync::broadcast::Sender<WindowAction>>,
+    ytdlp_update: Arc<tokio::sync::RwLock<YtdlpUpdateState>>,
 ) -> Router {
     let cors = CorsLayer::new()
         .allow_origin(Any)
@@ -83,12 +108,14 @@ pub fn router_with_window(
         .route("/api/playlist-info", post(playlist_info))
         .route("/api/jobs/batch", post(batch_add_jobs))
         .route("/api/bins/status", get(get_bins_status))
+        .route("/api/bins/ytdlp-status", get(get_ytdlp_update_status))
+        .route("/api/bins/check", post(check_bin_update))
         .route("/api/bins/update", post(update_bin))
         .route("/api/extension/status", get(get_extension_status))
         .route("/api/extension/open-browser", post(open_browser_extension))
         .route("/api/extension/open-folder", post(open_extension_folder))
         .layer(cors)
-        .with_state(AppState { queue: q, window_tx })
+        .with_state(AppState { queue: q, window_tx, ytdlp_update })
 }
 
 // --- embedded web UI -------------------------------------------------------
@@ -182,6 +209,92 @@ fn spawn_notification_watcher(q: Arc<Queue>) {
     });
 }
 
+fn now_unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn spawn_ytdlp_auto_updater(
+    q: Arc<Queue>,
+    ytdlp_update: Arc<tokio::sync::RwLock<YtdlpUpdateState>>,
+) {
+    tokio::spawn(async move {
+        // Let the server and UI boot immediately before touching the network.
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+
+        let cfg = q.config();
+        let (channel, _) = mdm_bins::ytdlp_repo_for_channel(&cfg.ytdlp_update_channel);
+        if !cfg.ytdlp_auto_update {
+            let mut st = ytdlp_update.write().await;
+            st.channel = channel.to_string();
+            return;
+        }
+
+        {
+            let mut st = ytdlp_update.write().await;
+            st.checking = true;
+            st.updating = true;
+            st.channel = channel.to_string();
+            st.last_error = None;
+            st.last_message = Some("Checking GitHub for yt-dlp updates...".into());
+        }
+
+        let installer = mdm_bins::Installer::new(&cfg);
+        let res = installer.update_ytdlp(&cfg).await;
+        let checked_at = now_unix_secs();
+
+        let mut notify_ver: Option<String> = None;
+        {
+            let mut st = ytdlp_update.write().await;
+            st.checking = false;
+            st.updating = false;
+            st.last_checked_at = Some(checked_at);
+            match res.action {
+                mdm_bins::BinAction::Installed { version, path, .. } => {
+                    tracing::info!("yt-dlp auto-updated to {version} ({path})");
+                    st.current_version = Some(version.clone());
+                    st.latest_version = Some(version.clone());
+                    st.update_available = false;
+                    st.path = Some(path);
+                    st.auto_updated = true;
+                    st.last_error = None;
+                    st.last_message = Some(format!("Auto-updated yt-dlp to {version}"));
+                    notify_ver = Some(version);
+                }
+                mdm_bins::BinAction::AlreadyOk { version, path } => {
+                    tracing::debug!("yt-dlp is already up to date ({version})");
+                    st.current_version = Some(version.clone());
+                    st.latest_version = Some(version.clone());
+                    st.update_available = false;
+                    st.path = Some(path);
+                    st.last_error = None;
+                    st.last_message = Some(format!("Up to date ({version})"));
+                }
+                mdm_bins::BinAction::Failed { error } => {
+                    tracing::warn!("yt-dlp startup auto-update failed: {error}");
+                    st.last_error = Some(error.clone());
+                    st.last_message = Some(format!("Auto-update check failed: {error}"));
+                }
+                mdm_bins::BinAction::Skipped { reason } => {
+                    st.last_message = Some(reason);
+                }
+            }
+        }
+
+        if let Some(ver) = notify_ver {
+            if cfg.notifications_enabled {
+                send_system_notification(
+                    "yt-dlp Updated — mDm",
+                    &format!("Media extractor updated to version {ver}"),
+                    None,
+                );
+            }
+        }
+    });
+}
+
 pub async fn serve(q: Arc<Queue>, addr: &str) -> std::io::Result<()> {
     serve_with_shutdown(q, addr, std::future::pending()).await
 }
@@ -191,10 +304,12 @@ pub async fn serve_with_window(
     addr: &str,
     window_tx: Option<tokio::sync::broadcast::Sender<WindowAction>>,
 ) -> std::io::Result<()> {
+    let ytdlp_update = Arc::new(tokio::sync::RwLock::new(YtdlpUpdateState::default()));
     spawn_notification_watcher(q.clone());
+    spawn_ytdlp_auto_updater(q.clone(), ytdlp_update.clone());
     let listener = tokio::net::TcpListener::bind(addr).await?;
     tracing::info!("mdm server listening on http://{addr}");
-    axum::serve(listener, router_with_window(q, window_tx))
+    axum::serve(listener, router_with_state(q, window_tx, ytdlp_update))
         .await
 }
 
@@ -203,10 +318,12 @@ pub async fn serve_with_shutdown(
     addr: &str,
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> std::io::Result<()> {
+    let ytdlp_update = Arc::new(tokio::sync::RwLock::new(YtdlpUpdateState::default()));
     spawn_notification_watcher(q.clone());
+    spawn_ytdlp_auto_updater(q.clone(), ytdlp_update.clone());
     let listener = tokio::net::TcpListener::bind(addr).await?;
     tracing::info!("mdm server listening on http://{addr}");
-    axum::serve(listener, router(q))
+    axum::serve(listener, router_with_state(q, None, ytdlp_update))
         .with_graceful_shutdown(shutdown)
         .await
 }
@@ -298,6 +415,87 @@ async fn get_bins_status(State(st): State<AppState>) -> Json<Vec<mdm_bins::BinSt
     Json(installer.status_all(&cfg).await)
 }
 
+async fn get_ytdlp_update_status(State(st): State<AppState>) -> Json<YtdlpUpdateState> {
+    let cfg = st.queue.config();
+    let (channel, _) = mdm_bins::ytdlp_repo_for_channel(&cfg.ytdlp_update_channel);
+    let mut snapshot = st.ytdlp_update.read().await.clone();
+    if snapshot.channel.is_empty() {
+        snapshot.channel = channel.to_string();
+    }
+    Json(snapshot)
+}
+
+async fn check_bin_update(
+    State(st): State<AppState>,
+    payload: Option<Json<UpdateBinReq>>,
+) -> (StatusCode, Json<serde_json::Value>) {
+    let target = payload
+        .map(|p| p.name.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "yt-dlp".to_string());
+    if target != "yt-dlp" {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "ok": false,
+                "error": format!("update check only supported for yt-dlp, got: {target}")
+            })),
+        );
+    }
+
+    let cfg = st.queue.config();
+    {
+        let mut up = st.ytdlp_update.write().await;
+        up.checking = true;
+    }
+
+    let installer = mdm_bins::Installer::new(&cfg);
+    let info = installer.check_ytdlp_update(&cfg).await;
+    let checked_at = now_unix_secs();
+
+    let message = if let Some(ref err) = info.error {
+        format!("Check failed: {err}")
+    } else if info.update_available {
+        match (&info.current_version, &info.latest_version) {
+            (Some(cur), Some(lat)) => format!("Update available: {cur} -> {lat}"),
+            (None, Some(lat)) => format!("yt-dlp not installed (latest: {lat})"),
+            _ => "Update available".to_string(),
+        }
+    } else if let Some(ref cur) = info.current_version {
+        format!("yt-dlp is up to date ({cur})")
+    } else {
+        "yt-dlp is up to date".to_string()
+    };
+
+    {
+        let mut up = st.ytdlp_update.write().await;
+        up.checking = false;
+        up.channel = info.channel.clone();
+        up.current_version = info.current_version.clone();
+        up.latest_version = info.latest_version.clone();
+        up.update_available = info.update_available;
+        up.path = info.path.clone();
+        up.last_checked_at = Some(checked_at);
+        up.last_error = info.error.clone();
+        up.last_message = Some(message.clone());
+    }
+
+    (
+        StatusCode::OK,
+        Json(json!({
+            "ok": info.error.is_none(),
+            "name": info.name,
+            "channel": info.channel,
+            "current_version": info.current_version,
+            "latest_version": info.latest_version,
+            "update_available": info.update_available,
+            "path": info.path,
+            "error": info.error,
+            "message": message,
+        })),
+    )
+}
+
 async fn update_bin(
     State(st): State<AppState>,
     Json(req): Json<UpdateBinReq>,
@@ -314,7 +512,53 @@ async fn update_bin(
             })),
         );
     }
-    let res = installer.install(target).await;
+
+    if target == "yt-dlp" {
+        let mut up = st.ytdlp_update.write().await;
+        up.updating = true;
+    }
+
+    let res = if target == "yt-dlp" {
+        installer.update_ytdlp(&cfg).await
+    } else {
+        installer.install_with_cfg(target, &cfg).await
+    };
+
+    if target == "yt-dlp" {
+        let checked_at = now_unix_secs();
+        let (channel, _) = mdm_bins::ytdlp_repo_for_channel(&cfg.ytdlp_update_channel);
+        let mut up = st.ytdlp_update.write().await;
+        up.updating = false;
+        up.checking = false;
+        up.channel = channel.to_string();
+        up.last_checked_at = Some(checked_at);
+        match &res.action {
+            mdm_bins::BinAction::Installed { version, path, .. } => {
+                up.current_version = Some(version.clone());
+                up.latest_version = Some(version.clone());
+                up.update_available = false;
+                up.path = Some(path.clone());
+                up.last_error = None;
+                up.last_message = Some(format!("Successfully updated yt-dlp to {version}"));
+            }
+            mdm_bins::BinAction::AlreadyOk { version, path } => {
+                up.current_version = Some(version.clone());
+                up.latest_version = Some(version.clone());
+                up.update_available = false;
+                up.path = Some(path.clone());
+                up.last_error = None;
+                up.last_message = Some(format!("yt-dlp is already up to date ({version})"));
+            }
+            mdm_bins::BinAction::Failed { error } => {
+                up.last_error = Some(error.clone());
+                up.last_message = Some(format!("Update failed: {error}"));
+            }
+            mdm_bins::BinAction::Skipped { reason } => {
+                up.last_message = Some(reason.clone());
+            }
+        }
+    }
+
     match res.action {
         mdm_bins::BinAction::Installed { version, path, sha_ok } => {
             (
@@ -334,6 +578,7 @@ async fn update_bin(
                 StatusCode::OK,
                 Json(json!({
                     "ok": true,
+                    "already_ok": true,
                     "name": target,
                     "version": version,
                     "path": path,
@@ -896,6 +1141,8 @@ struct ConfigUpdate {
     ytdlp_audio_format: Option<String>,
     ytdlp_fragments: Option<u32>,
     ytdlp_embed_subs: Option<bool>,
+    ytdlp_auto_update: Option<bool>,
+    ytdlp_update_channel: Option<String>,
     theme: Option<String>,
     accent_color: Option<String>,
     widget_shape: Option<String>,
@@ -1020,6 +1267,15 @@ async fn put_config(
     }
     if let Some(v) = up.ytdlp_embed_subs {
         cfg.ytdlp_embed_subs = v;
+    }
+    if let Some(v) = up.ytdlp_auto_update {
+        cfg.ytdlp_auto_update = v;
+    }
+    if let Some(v) = up.ytdlp_update_channel {
+        let s = v.trim().to_ascii_lowercase();
+        if matches!(s.as_str(), "stable" | "nightly") {
+            cfg.ytdlp_update_channel = s;
+        }
     }
     if let Some(t) = up.theme {
         let t_clean = t.trim().to_lowercase();

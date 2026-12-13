@@ -18,7 +18,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tracing::{debug, warn};
 
 pub struct Ytdlp {
-    bin: PathBuf,
+    bin: Option<PathBuf>,
     /// yt-dlp's external_downloader passthrough requires aria2c; optional.
     with_aria2: bool,
     /// job_id -> yt-dlp child pid (for out-of-band kills on remove()).
@@ -49,10 +49,13 @@ impl Ytdlp {
         offload: bool,
         embed_thumbnail: bool,
     ) -> std::result::Result<JobDone, JobError> {
+        let bin = self
+            .resolve_bin(&ctx.cfg)
+            .map_err(|e| JobError::Fatal(e.to_string()))?;
         let args = build_args(job, offload, &ctx.cfg, embed_thumbnail);
         debug!("yt-dlp args: {args:?}");
 
-        let mut cmd = tokio::process::Command::new(&self.bin);
+        let mut cmd = tokio::process::Command::new(&bin);
         #[cfg(unix)]
         cmd.process_group(0);
         #[cfg(windows)]
@@ -69,7 +72,7 @@ impl Ytdlp {
                 path_dirs.push(parent.to_path_buf());
             }
         }
-        if let Some(parent) = self.bin.parent() {
+        if let Some(parent) = bin.parent() {
             if !path_dirs.contains(&parent.to_path_buf()) {
                 path_dirs.push(parent.to_path_buf());
             }
@@ -316,9 +319,19 @@ impl Ytdlp {
     }
 
     pub fn from_config(cfg: &Config) -> Result<Ytdlp> {
-        let bin = bin_path("yt-dlp", cfg)?;
+        let bin = bin_path("yt-dlp", cfg).ok();
         let with_aria2 = bin_path("aria2c", cfg).is_ok();
         Ok(Ytdlp { bin, with_aria2, children: Mutex::new(HashMap::new()) })
+    }
+
+    fn resolve_bin(&self, cfg: &Config) -> Result<PathBuf> {
+        bin_path("yt-dlp", cfg).or_else(|e| {
+            self.bin
+                .as_ref()
+                .filter(|p| p.is_file())
+                .cloned()
+                .ok_or(e)
+        })
     }
 
     fn register_child(&self, job_id: &str, pid: u32) {
@@ -389,8 +402,9 @@ impl Engine for Ytdlp {
         EngineKind::Ytdlp
     }
 
-    async fn resolve(&self, job: &Job, _ctx: &EngineCtx) -> Result<mdm_core::ResolveInfo> {
-        let mut cmd = tokio::process::Command::new(&self.bin);
+    async fn resolve(&self, job: &Job, ctx: &EngineCtx) -> Result<mdm_core::ResolveInfo> {
+        let bin = self.resolve_bin(&ctx.cfg)?;
+        let mut cmd = tokio::process::Command::new(&bin);
         #[cfg(windows)]
         cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
         cmd.args([
@@ -413,7 +427,7 @@ impl Engine for Ytdlp {
                 path_dirs.push(parent.to_path_buf());
             }
         }
-        if let Some(parent) = self.bin.parent() {
+        if let Some(parent) = bin.parent() {
             path_dirs.push(parent.to_path_buf());
         }
         path_dirs.push(mdm_core::data_dir().join("bin"));
@@ -458,7 +472,7 @@ impl Engine for Ytdlp {
     }
 
     async fn run(&self, job: Job, ctx: EngineCtx) -> std::result::Result<JobDone, JobError> {
-        let offload = self.with_aria2 && ctx.cfg.aria2_offload;
+        let offload = (bin_path("aria2c", &ctx.cfg).is_ok() || self.with_aria2) && ctx.cfg.aria2_offload;
         let mut result = self.run_once(&job, &ctx, offload, ctx.cfg.embed_thumbnail).await;
 
         // If browser cookie extraction failed (e.g. Chrome cookie database locked or App-Bound encryption),

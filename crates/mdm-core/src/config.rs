@@ -91,6 +91,10 @@ pub struct Config {
     pub ytdlp_fragments: u32,
     /// yt-dlp: pack downloaded subtitles into the output file (needs ffmpeg).
     pub ytdlp_embed_subs: bool,
+    /// yt-dlp: automatically check and update yt-dlp in the background on startup.
+    pub ytdlp_auto_update: bool,
+    /// yt-dlp: release channel ("stable" | "nightly"). Default: "stable".
+    pub ytdlp_update_channel: String,
     /// UI theme mode: "dark" | "light" | "system". Default: "dark".
     pub theme: String,
     /// UI accent color hex. Default: "#e8934a" (Amber Orange).
@@ -144,6 +148,8 @@ impl Default for Config {
             ytdlp_audio_format: "mp3".into(),
             ytdlp_fragments: 4,
             ytdlp_embed_subs: false,
+            ytdlp_auto_update: true,
+            ytdlp_update_channel: "stable".into(),
             theme: "dark".into(),
             accent_color: "#e8934a".into(),
             widget_shape: "pill".into(),

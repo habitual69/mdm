@@ -40,8 +40,13 @@ impl KindArg {
 enum Cmd {
     /// Ensure yt-dlp / aria2c / ffmpeg exist (installs missing ones, no root).
     Setup {
-        #[arg(long, help = "reinstall even when present")]
+        #[arg(long, help = "reinstall/update even when present")]
         force: bool,
+        #[arg(long, help = "restrict to one engine (yt-dlp|aria2c|ffmpeg)")]
+        only: Option<String>,
+    },
+    /// Check for and install updates to yt-dlp / aria2c / ffmpeg.
+    Update {
         #[arg(long, help = "restrict to one engine (yt-dlp|aria2c|ffmpeg)")]
         only: Option<String>,
     },
@@ -84,6 +89,7 @@ async fn dispatch(cmd: Cmd) -> Result<()> {
     match cmd {
         Cmd::Daemon => run_daemon().await,
         Cmd::Setup { force, only } => run_setup(force, only).await,
+        Cmd::Update { only } => run_setup(true, only.or_else(|| Some("yt-dlp".to_string()))).await,
         Cmd::Add { urls, format, kind, out } => {
             if urls.is_empty() {
                 bail!("add: give at least one URL");
@@ -264,19 +270,23 @@ async fn run_setup(force: bool, only: Option<String>) -> Result<()> {
         }],
         None => vec!["yt-dlp", "aria2c", "ffmpeg"],
     };
-    if force {
-        for name in targets {
-            let st = installer.install(name).await;
-            match st.action {
-                mdm_bins::BinAction::Installed { path, version, sha_ok } => {
-                    println!(
-                        "installed {name} {version} -> {path}{}",
-                        sha_ok.map(|b| if b { "  [sha256 ok]" } else { "  [unverified]" }).unwrap_or_default()
-                    );
-                }
-                mdm_bins::BinAction::Failed { error } => println!("FAILED {name}: {error}"),
-                other => println!("{name}: {other:?}"),
+    for name in targets {
+        if !force && mdm_core::bin_path(name, &cfg).is_ok() {
+            continue;
+        }
+        let st = installer.install_with_cfg(name, &cfg).await;
+        match st.action {
+            mdm_bins::BinAction::Installed { path, version, sha_ok } => {
+                println!(
+                    "installed {name} {version} -> {path}{}",
+                    sha_ok.map(|b| if b { "  [sha256 ok]" } else { "  [unverified]" }).unwrap_or_default()
+                );
             }
+            mdm_bins::BinAction::AlreadyOk { path, version } => {
+                println!("{name} {version} is already up to date -> {path}");
+            }
+            mdm_bins::BinAction::Failed { error } => println!("FAILED {name}: {error}"),
+            other => println!("{name}: {other:?}"),
         }
     }
     println!("state after setup:");
