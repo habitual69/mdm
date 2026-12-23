@@ -55,6 +55,7 @@ jobs:
             build-essential \
             pkg-config \
             squashfs-tools \
+            desktop-file-utils \
             file
 
       - name: Get appimagetool
