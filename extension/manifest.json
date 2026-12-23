@@ -1,9 +1,11 @@
 {
   "manifest_version": 3,
-  "name": "mDm — Media Download Manager Helper",
-  "short_name": "mDm Helper",
-  "version": "1.0.0",
-  "description": "Download videos, audio, and media from YouTube, Twitter/X, Reddit, TikTok, and all platforms directly with mDm via IDM-style floating video bar.",
+  "name": "mDm — Media Download Manager",
+  "short_name": "mDm",
+  "version": "0.1.0.5",
+  "version_name": "0.1.0",
+  "minimum_chrome_version": "116",
+  "description": "Send videos, music and files from any page to the mDm app on this computer.",
   "icons": {
     "16": "icons/icon16.png",
     "32": "icons/icon32.png",
@@ -25,26 +27,29 @@
   },
   "content_scripts": [
     {
-      "matches": ["<all_urls>"],
-      "js": ["dialog-core.js", "content.js"],
-      "css": ["content.css"],
+      "matches": [
+        "<all_urls>"
+      ],
+      "js": [
+        "shared.js",
+        "dialog-core.js",
+        "content.js"
+      ],
       "all_frames": true,
       "run_at": "document_idle"
     }
   ],
   "permissions": [
-    "activeTab",
     "tabs",
     "contextMenus",
     "storage",
     "notifications",
     "webRequest",
     "downloads",
-    "cookies"
+    "cookies",
+    "clipboardRead"
   ],
   "host_permissions": [
-    "http://127.0.0.1:5757/*",
-    "http://localhost:5757/*",
     "<all_urls>"
   ]
 }

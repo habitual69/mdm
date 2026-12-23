@@ -1,26 +1,26 @@
 //! yt-dlp engine: spawn the extractor, stream progress, kill cleanly on cancel.
 
+#[cfg(windows)]
+mod certs;
 mod parse;
+mod runner;
 mod signal;
 
 use std::collections::HashMap;
-use std::path::PathBuf;
-use std::process::Stdio;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use mdm_core::{
-    bin_path, Config, Engine, EngineCtx, EngineKind, Error, Job, JobDone, JobError, JobPatch,
-    JobState, Result,
+    bin_path, cookie_file, is_socks_proxy, Config, Engine, EngineCtx, EngineKind, Job, JobDone,
+    JobError, JobPatch, JobState, Result,
 };
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+use tokio::io::AsyncReadExt;
 use tracing::{debug, warn};
 
 pub struct Ytdlp {
     bin: Option<PathBuf>,
-    /// yt-dlp's external_downloader passthrough requires aria2c; optional.
-    with_aria2: bool,
     /// job_id -> yt-dlp child pid (for out-of-band kills on remove()).
     children: Mutex<HashMap<String, u32>>,
 }
@@ -39,7 +39,29 @@ fn is_fatal(msg: &str) -> bool {
     FATAL_PATTERNS.iter().any(|p| msg.contains(p))
 }
 
-pub use mdm_core::find_js_runtime;
+/// Puts a sentence people understand before an error about the proxy: the one
+/// from the settings, or the one of the system, often an ad blocker or a virus
+/// scanner. The original text follows on the next line.
+pub(crate) fn explain(msg: String, cfg: &Config) -> String {
+    let has = |parts: &[&str]| parts.iter().any(|p| msg.contains(p));
+    if !has(&["ProxyError", "over proxy", "CONNECT tunnel failed", "Proxy CONNECT aborted"]) {
+        return msg;
+    }
+    let own = cfg.proxy.as_deref().is_some_and(|p| !p.trim().is_empty());
+    let who = if own { "The proxy in mDm's settings" } else { "Your proxy or web filter (such as AdGuard)" };
+    let what = if has(&["failed: 407", "response 407"]) {
+        "asks for a login. Add the name and password to the proxy address in mDm's settings."
+    } else if has(&["NewConnectionError", "over proxy", "ConnectTimeout"]) {
+        "does not answer. Start it, or switch the proxy off, then try again."
+    } else if own {
+        "refused the connection to this site. Check the proxy or remove it, then try again."
+    } else {
+        "refused the connection to this site. Allow the site there or pause the filter, then try again."
+    };
+    format!("{who} {what}\n{msg}")
+}
+
+pub use runner::probe;
 
 impl Ytdlp {
     async fn run_once(
@@ -51,277 +73,104 @@ impl Ytdlp {
     ) -> std::result::Result<JobDone, JobError> {
         let bin = self
             .resolve_bin(&ctx.cfg)
-            .map_err(|e| JobError::Fatal(e.to_string()))?;
+            // Retried: on the first start it may still be downloading.
+            .map_err(|e| JobError::Retry(e.to_string()))?;
         let args = build_args(job, offload, &ctx.cfg, embed_thumbnail);
         debug!("yt-dlp args: {args:?}");
 
-        let mut cmd = tokio::process::Command::new(&bin);
-        #[cfg(unix)]
-        cmd.process_group(0);
-        #[cfg(windows)]
-        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-        let _ = std::fs::create_dir_all(&job.output_dir);
-        cmd.current_dir(&job.output_dir);
-
-        // Enrich PATH so yt-dlp can locate bundled binaries (aria2c, ffmpeg, node)
-        let mut path_dirs = Vec::new();
-        if let Ok(exe) = std::env::current_exe() {
-            if let Some(parent) = exe.parent() {
-                path_dirs.push(parent.join("bin"));
-                path_dirs.push(parent.join("resources").join("bin"));
-                path_dirs.push(parent.to_path_buf());
-            }
-        }
-        if let Some(parent) = bin.parent() {
-            if !path_dirs.contains(&parent.to_path_buf()) {
-                path_dirs.push(parent.to_path_buf());
-            }
-        }
-        if let Ok(ref aria2_path) = bin_path("aria2c", &ctx.cfg) {
-            if let Some(parent) = aria2_path.parent() {
-                if !path_dirs.contains(&parent.to_path_buf()) {
-                    path_dirs.push(parent.to_path_buf());
-                }
-            }
-        }
-        if let Ok(ref ffmpeg_path) = bin_path("ffmpeg", &ctx.cfg) {
-            if let Some(parent) = ffmpeg_path.parent() {
-                if !path_dirs.contains(&parent.to_path_buf()) {
-                    path_dirs.push(parent.to_path_buf());
-                }
-            }
-        }
-        path_dirs.push(mdm_core::data_dir().join("bin"));
-        if let Some(ref js) = find_js_runtime() {
-            if let Some(parent) = js.parent() {
-                if !path_dirs.contains(&parent.to_path_buf()) {
-                    path_dirs.push(parent.to_path_buf());
-                }
-            }
-        }
-        if let Ok(cur_path) = std::env::var("PATH") {
-            path_dirs.extend(std::env::split_paths(&cur_path));
-        }
-        if let Ok(joined) = std::env::join_paths(&path_dirs) {
-            cmd.env("PATH", joined);
-        }
-
-        cmd.args(args.iter().map(|s| s.as_str()))
-            .env("NO_COLOR", "1")
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-
-        let mut child = cmd
+        std::fs::create_dir_all(&job.output_dir).map_err(|e| {
+            JobError::Fatal(format!("cannot create {}: {e}", job.output_dir.display()))
+        })?;
+        let mut child = runner::command(&bin, &ctx.cfg)
+            .current_dir(&job.output_dir)
+            .args(&args)
             .spawn()
             .map_err(|e| JobError::Fatal(format!("spawn yt-dlp: {e}")))?;
         let pid = child.id().unwrap_or(0);
-        self.register_child(&job.id, pid);
+        self.children().insert(job.id.clone(), pid);
+        let result = self.supervise(job, ctx, &mut child, pid).await;
+        self.children().remove(&job.id);
+        result
+    }
 
-        let stdout = child.stdout.take().expect("stdout piped");
+    /// Stream progress until the process ends or the job is cancelled.
+    async fn supervise(
+        &self,
+        job: &Job,
+        ctx: &EngineCtx,
+        child: &mut tokio::process::Child,
+        pid: u32,
+    ) -> std::result::Result<JobDone, JobError> {
+        let mut stdout = child.stdout.take().expect("stdout piped");
         let stderr = child.stderr.take().expect("stderr piped");
+        let stderr_task = tokio::spawn(read_tail(stderr));
 
-        // Keep a bounded stderr tail for error reporting.
-        let stderr_task = tokio::spawn(async move {
-            let mut reader = BufReader::new(stderr);
-            let mut buf = String::new();
-            loop {
-                let mut line = String::new();
-                match reader.read_line(&mut line).await {
-                    Ok(0) => break,
-                    Ok(_) => {
-                        buf.push_str(&line);
-                        if buf.len() > 16_000 {
-                            let cut = buf.len() - 8_000;
-                            buf.drain(..cut);
-                        }
-                    }
-                    Err(_) => break,
-                }
-            }
-            buf
-        });
-
-        let mut reader = BufReader::new(stdout);
-        let mut last_emit = tokio::time::Instant::now() - Duration::from_secs(1);
-        let mut final_path: Option<PathBuf> = None;
-        let mut raw_chunk = [0u8; 2048];
-        let mut pending = String::new();
-
-        // Main streaming loop: exit when stdout EOFs or the child terminates.
-        loop {
+        let mut out = OutputReader::new(job, ctx);
+        let mut chunk = [0u8; 4096];
+        let mut open = true;
+        let status = loop {
             tokio::select! {
                 biased;
                 _ = ctx.cancel.cancelled() => {
+                    // The tree first: once the parent is gone its children
+                    // (the real yt-dlp, aria2c) can no longer be found.
+                    let _ = tokio::task::spawn_blocking(move || signal::kill_tree(pid)).await;
                     let _ = child.start_kill();
-                    signal::kill_tree(pid);
-                    self.unregister_child(&job.id);
+                    let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
                     return Err(JobError::Cancelled);
                 }
-                status = child.wait() => {
-                    // Child exited before stdout EOF; drain the rest quickly.
-                    let final_status = status;
-                    if let Ok(s) = &final_status
-                        && s.success()
-                    {
-                        // Drain remaining stdout lines best-effort.
-                        let deadline = tokio::time::sleep(Duration::from_millis(500));
-                        tokio::pin!(deadline);
-                        loop {
-                            tokio::select! {
-                                _ = &mut deadline => break,
-                                n = reader.read(&mut raw_chunk) => {
-                                    let count = n.unwrap_or(0);
-                                    if count == 0 { break; }
-                                    pending.push_str(&String::from_utf8_lossy(&raw_chunk[..count]));
-                                    while let Some(idx) = pending.find(['\r', '\n']) {
-                                        let line: String = pending.drain(..idx).collect();
-                                        while pending.starts_with('\r') || pending.starts_with('\n') {
-                                            pending.drain(..1);
-                                        }
-                                        let trimmed = line.trim();
-                                        if !trimmed.is_empty() {
-                                            handle_line(
-                                                trimmed,
-                                                job,
-                                                ctx,
-                                                &mut final_path,
-                                                &mut last_emit,
-                                            );
-                                        }
-                                    }
-                                }
-                            }
-                        }
+                n = stdout.read(&mut chunk), if open => match n {
+                    Ok(0) => open = false,
+                    Ok(n) => out.push(&chunk[..n]),
+                    Err(e) => {
+                        warn!("stdout read error: {e}");
+                        open = false;
                     }
-                    let stderr_tail = stderr_task.await.unwrap_or_default();
-                    self.unregister_child(&job.id);
-                    return match final_status {
-                        Ok(s) if s.success() => {
-                            let title = final_path
-                                .as_ref()
-                                .and_then(|p| p.file_stem())
-                                .map(|s| s.to_string_lossy().into_owned());
-                            Ok(JobDone { output_path: final_path, title })
-                        }
-                        Ok(s) => {
-                            let msg = format!(
-                                "yt-dlp exited with code {}: {}",
-                                s.code().unwrap_or(-1),
-                                last_lines(&stderr_tail, 12)
-                            );
-                            // If postprocessing (like AVIF thumbnail conversion / cover art embedding) failed,
-                            // but the media file itself was already completely downloaded to disk, accept it!
-                            if msg.contains("Postprocessing") || msg.contains("ThumbnailsConvertor") || msg.contains("EmbedThumbnail") {
-                                if let Some(ref p) = final_path {
-                                    if p.is_file() && p.metadata().map(|m| m.len() > 0).unwrap_or(false) {
-                                        warn!("yt-dlp postprocessing non-fatal warning; media file exists at {:?}", p);
-                                        let title = p.file_stem().map(|stem| stem.to_string_lossy().into_owned());
-                                        return Ok(JobDone { output_path: Some(p.clone()), title });
-                                    }
-                                }
-                                if let Ok(entries) = std::fs::read_dir(&job.output_dir) {
-                                    for entry in entries.flatten() {
-                                        let p = entry.path();
-                                        let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("");
-                                        if !p.to_string_lossy().ends_with(".part") && matches!(ext, "mp4" | "mkv" | "webm" | "mp3" | "m4a") {
-                                            if let Ok(meta) = p.metadata() {
-                                                if meta.len() > 1024 * 512 {
-                                                    let stem = p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-                                                    if job.title.as_deref().map(|t| stem.contains(t) || t.contains(&stem)).unwrap_or(false)
-                                                        || job.url.split('/').any(|seg| !seg.is_empty() && stem.contains(seg)) {
-                                                        warn!("yt-dlp postprocessing non-fatal warning; found downloaded media at {:?}", p);
-                                                        return Ok(JobDone { output_path: Some(p), title: Some(stem) });
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            if is_fatal(&msg) {
-                                Err(JobError::Fatal(msg))
-                            } else {
-                                Err(JobError::Retry(msg))
-                            }
-                        }
-                        Err(e) => Err(JobError::Retry(format!("yt-dlp wait error: {e}"))),
-                    };
-                }
-                n = reader.read(&mut raw_chunk) => {
-                    match n {
-                        Ok(0) => { /* EOF: fall through to wait branch */ }
-                        Ok(count) => {
-                            pending.push_str(&String::from_utf8_lossy(&raw_chunk[..count]));
-                            while let Some(idx) = pending.find(['\r', '\n']) {
-                                let line: String = pending.drain(..idx).collect();
-                                while pending.starts_with('\r') || pending.starts_with('\n') {
-                                    pending.drain(..1);
-                                }
-                                let trimmed = line.trim();
-                                if !trimmed.is_empty() {
-                                    handle_line(
-                                        trimmed,
-                                        job,
-                                        ctx,
-                                        &mut final_path,
-                                        &mut last_emit,
-                                    );
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            warn!("stdout read error: {e}");
-                            break;
-                        }
-                    }
-                }
+                },
+                status = child.wait() => break status,
+            }
+        };
+        // Drain what is left; a stray grandchild may keep the pipe open.
+        while open {
+            match tokio::time::timeout(Duration::from_millis(500), stdout.read(&mut chunk)).await {
+                Ok(Ok(n)) if n > 0 => out.push(&chunk[..n]),
+                _ => open = false,
             }
         }
-
-        // stdout EOF before exit: wait for the child to terminate.
-        let status = tokio::select! {
-            biased;
-            _ = ctx.cancel.cancelled() => {
-                let _ = child.start_kill();
-                signal::kill_tree(pid);
-                self.unregister_child(&job.id);
-                return Err(JobError::Cancelled);
-            }
-            s = child.wait() => s,
+        out.finish();
+        let final_path = out.final_path;
+        let stderr_tail = match tokio::time::timeout(Duration::from_secs(2), stderr_task).await {
+            Ok(Ok(tail)) => tail,
+            _ => String::new(),
         };
 
-        let stderr_tail = stderr_task.await.unwrap_or_default();
-        self.unregister_child(&job.id);
-
-        match status {
-            Ok(s) if s.success() => {
-                let title = final_path
-                    .as_ref()
-                    .and_then(|p| p.file_stem())
-                    .map(|s| s.to_string_lossy().into_owned());
-                Ok(JobDone { output_path: final_path, title })
-            }
-            Ok(s) => {
-                let msg = format!(
-                    "yt-dlp exited with code {}: {}",
-                    s.code().unwrap_or(-1),
-                    last_lines(&stderr_tail, 12)
-                );
-                if is_fatal(&msg) {
-                    Err(JobError::Fatal(msg))
-                } else {
-                    Err(JobError::Retry(msg))
-                }
-            }
-            Err(e) => Err(JobError::Retry(format!("yt-dlp wait error: {e}"))),
+        let status = status.map_err(|e| JobError::Retry(format!("yt-dlp wait error: {e}")))?;
+        if status.success() {
+            return Ok(done(final_path));
         }
+        let msg = format!(
+            "yt-dlp exited with code {}: {}",
+            status.code().unwrap_or(-1),
+            last_lines(&stderr_tail, 12)
+        );
+        // Postprocessing (thumbnail conversion / cover art) may fail after the
+        // media itself was completely downloaded: accept the file.
+        if (msg.contains("Postprocessing")
+            || msg.contains("ThumbnailsConvertor")
+            || msg.contains("EmbedThumbnail"))
+            && let Some(p) = final_path.filter(|p| is_media_file(p)).or_else(|| find_media(job))
+        {
+            warn!("yt-dlp postprocessing failed; keeping downloaded media {}", p.display());
+            return Ok(done(Some(p)));
+        }
+        let fatal = is_fatal(&msg);
+        let msg = explain(msg, &ctx.cfg);
+        Err(if fatal { JobError::Fatal(msg) } else { JobError::Retry(msg) })
     }
 
     pub fn from_config(cfg: &Config) -> Result<Ytdlp> {
         let bin = bin_path("yt-dlp", cfg).ok();
-        let with_aria2 = bin_path("aria2c", cfg).is_ok();
-        Ok(Ytdlp { bin, with_aria2, children: Mutex::new(HashMap::new()) })
+        Ok(Ytdlp { bin, children: Mutex::new(HashMap::new()) })
     }
 
     fn resolve_bin(&self, cfg: &Config) -> Result<PathBuf> {
@@ -334,16 +183,92 @@ impl Ytdlp {
         })
     }
 
-    fn register_child(&self, job_id: &str, pid: u32) {
-        self.children.lock().unwrap().insert(job_id.into(), pid);
-    }
-
-    fn unregister_child(&self, job_id: &str) {
-        let _ = self.children.lock().unwrap().remove(job_id);
+    fn children(&self) -> std::sync::MutexGuard<'_, HashMap<String, u32>> {
+        self.children.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 
-fn last_lines(s: &str, n: usize) -> String {
+fn done(path: Option<PathBuf>) -> JobDone {
+    let title = path
+        .as_ref()
+        .and_then(|p| p.file_stem())
+        .map(|s| s.to_string_lossy().into_owned());
+    JobDone { output_path: path, title }
+}
+
+fn is_media_file(p: &Path) -> bool {
+    let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("");
+    matches!(ext, "mp4" | "mkv" | "webm" | "mp3" | "m4a" | "opus" | "flac" | "wav" | "ogg")
+        && p.metadata().is_ok_and(|m| m.is_file() && m.len() > 0)
+}
+
+/// Finished media of this job in its output directory: the name carries the
+/// title or the video id from the URL.
+fn find_media(job: &Job) -> Option<PathBuf> {
+    let title = job.title.as_deref().filter(|t| !t.is_empty());
+    let ids: Vec<&str> =
+        job.url.split(['/', '=', '?', '&']).skip(3).filter(|s| s.len() >= 6).collect();
+    std::fs::read_dir(&job.output_dir).ok()?.flatten().map(|e| e.path()).find(|p| {
+        let stem = p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        is_media_file(p)
+            && (title.is_some_and(|t| stem.contains(t)) || ids.iter().any(|id| stem.contains(id)))
+    })
+}
+
+/// Last part of a stream, for error reporting.
+async fn read_tail(mut stream: impl tokio::io::AsyncRead + Unpin) -> String {
+    let mut buf: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 4096];
+    while let Ok(n) = stream.read(&mut chunk).await {
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if buf.len() > 16_000 {
+            buf.drain(..buf.len() - 8_000);
+        }
+    }
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
+/// Splits raw output into lines (yt-dlp and aria2c also use bare \r). Works on
+/// bytes, so a character cut in half by a read boundary survives.
+struct OutputReader<'a> {
+    job: &'a Job,
+    ctx: &'a EngineCtx,
+    pending: Vec<u8>,
+    final_path: Option<PathBuf>,
+    last_emit: Option<tokio::time::Instant>,
+}
+
+impl<'a> OutputReader<'a> {
+    fn new(job: &'a Job, ctx: &'a EngineCtx) -> Self {
+        OutputReader { job, ctx, pending: Vec::new(), final_path: None, last_emit: None }
+    }
+
+    fn push(&mut self, bytes: &[u8]) {
+        self.pending.extend_from_slice(bytes);
+        while let Some(idx) = self.pending.iter().position(|b| matches!(b, b'\r' | b'\n')) {
+            let line: Vec<u8> = self.pending.drain(..=idx).collect();
+            self.line(&line);
+        }
+    }
+
+    fn finish(&mut self) {
+        let rest = std::mem::take(&mut self.pending);
+        self.line(&rest);
+    }
+
+    fn line(&mut self, raw: &[u8]) {
+        let text = String::from_utf8_lossy(raw);
+        let text = text.trim();
+        if !text.is_empty() {
+            handle_line(text, self.job, self.ctx, &mut self.final_path, &mut self.last_emit);
+        }
+    }
+}
+
+pub(crate) fn last_lines(s: &str, n: usize) -> String {
     let lines: Vec<&str> = s.lines().collect();
     let start = lines.len().saturating_sub(n);
     lines[start..].join("\n")
@@ -354,20 +279,21 @@ fn handle_line(
     job: &Job,
     ctx: &EngineCtx,
     final_path: &mut Option<PathBuf>,
-    last_emit: &mut tokio::time::Instant,
+    last_emit: &mut Option<tokio::time::Instant>,
 ) {
     match parse::classify(line) {
-        parse::Line::Progress { pct, total, speed, eta, .. } => {
+        parse::Line::Progress { pct, downloaded, total, speed, eta } => {
             let now = tokio::time::Instant::now();
-            if now - *last_emit >= Duration::from_millis(200) || pct >= 100.0 {
-                *last_emit = now;
+            if last_emit.is_none_or(|t| now - t >= Duration::from_millis(200)) || pct >= 100.0 {
+                *last_emit = Some(now);
                 let mut patch = JobPatch::for_id(&job.id, JobState::Running);
                 patch.progress = Some(pct);
                 patch.total_bytes = total;
                 patch.speed_bps = speed;
                 patch.eta_sec = eta;
-                patch.downloaded_bytes =
-                    total.map(|t| ((pct / 100.0).clamp(0.0, 1.0) as i64) * t);
+                patch.downloaded_bytes = downloaded.or_else(|| {
+                    total.map(|t| ((pct as f64 / 100.0).clamp(0.0, 1.0) * t as f64) as i64)
+                });
                 ctx.send_patch(&job.id, patch);
             }
         }
@@ -403,62 +329,7 @@ impl Engine for Ytdlp {
     }
 
     async fn resolve(&self, job: &Job, ctx: &EngineCtx) -> Result<mdm_core::ResolveInfo> {
-        let bin = self.resolve_bin(&ctx.cfg)?;
-        let mut cmd = tokio::process::Command::new(&bin);
-        #[cfg(windows)]
-        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-        cmd.args([
-            "--no-config",
-            "--no-warnings",
-            "--no-check-certificates",
-            "--flat-playlist",
-            "--dump-single-json",
-        ]);
-
-        if job.url.contains("youtube.com") || job.url.contains("youtu.be") {
-            cmd.args(["--extractor-args", "youtube:player_client=default,web,android"]);
-        }
-
-        let mut path_dirs = Vec::new();
-        if let Ok(exe) = std::env::current_exe() {
-            if let Some(parent) = exe.parent() {
-                path_dirs.push(parent.join("bin"));
-                path_dirs.push(parent.join("resources").join("bin"));
-                path_dirs.push(parent.to_path_buf());
-            }
-        }
-        if let Some(parent) = bin.parent() {
-            path_dirs.push(parent.to_path_buf());
-        }
-        path_dirs.push(mdm_core::data_dir().join("bin"));
-        if let Some(ref js) = find_js_runtime() {
-            if let Some(parent) = js.parent() {
-                path_dirs.push(parent.to_path_buf());
-            }
-        }
-        if let Ok(cur_path) = std::env::var("PATH") {
-            path_dirs.extend(std::env::split_paths(&cur_path));
-        }
-        if let Ok(joined) = std::env::join_paths(&path_dirs) {
-            cmd.env("PATH", joined);
-        }
-
-        cmd.arg(&job.url)
-            .env("NO_COLOR", "1")
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-
-        let out = cmd
-            .output()
-            .await
-            .map_err(|e| Error::Engine(format!("spawn yt-dlp: {e}")))?;
-
-        if !out.status.success() {
-            let msg = String::from_utf8_lossy(&out.stderr);
-            let tail = last_lines(&msg, 3);
-            return Err(Error::Engine(format!("resolve failed: {tail}")));
-        }
-        let v: serde_json::Value = serde_json::from_slice(&out.stdout)?;
+        let v = probe(&job.url, &ctx.cfg, &["--flat-playlist"], Duration::from_secs(60)).await?;
         let title = v.get("title").and_then(|t| t.as_str()).map(String::from);
         if v.get("_type").and_then(|t| t.as_str()) == Some("playlist") {
             let count = v
@@ -472,7 +343,10 @@ impl Engine for Ytdlp {
     }
 
     async fn run(&self, job: Job, ctx: EngineCtx) -> std::result::Result<JobDone, JobError> {
-        let offload = (bin_path("aria2c", &ctx.cfg).is_ok() || self.with_aria2) && ctx.cfg.aria2_offload;
+        // aria2 cannot use SOCKS proxies and would silently go direct.
+        let offload = ctx.cfg.aria2_offload
+            && !is_socks_proxy(ctx.cfg.proxy.as_deref())
+            && bin_path("aria2c", &ctx.cfg).is_ok();
         let mut result = self.run_once(&job, &ctx, offload, ctx.cfg.embed_thumbnail).await;
 
         // If browser cookie extraction failed (e.g. Chrome cookie database locked or App-Bound encryption),
@@ -543,19 +417,17 @@ impl Engine for Ytdlp {
     }
 
     async fn remove(&self, job: &Job) {
-        let pid = self.children.lock().unwrap().remove(&job.id);
+        let pid = self.children().remove(&job.id);
         if let Some(pid) = pid {
-            signal::kill_tree(pid);
+            let _ = tokio::task::spawn_blocking(move || signal::kill_tree(pid)).await;
         }
     }
 }
 
 fn build_args(job: &Job, offload: bool, cfg: &Config, embed_thumbnail: bool) -> Vec<String> {
     let out = job.output_dir.display().to_string();
-    let mut args: Vec<String> = vec![
-        "--no-config".into(),
-        "--no-warnings".into(),
-        "--no-check-certificates".into(),
+    let mut args = runner::common_args(&job.url, cfg);
+    args.extend([
         "--newline".into(),
         "--progress".into(),
         "--continue".into(),
@@ -573,48 +445,18 @@ fn build_args(job: &Job, offload: bool, cfg: &Config, embed_thumbnail: bool) -> 
         "--windows-filenames".into(),
         "-o".into(),
         "%(title).100B [%(id).30B].%(ext)s".into(),
-    ];
+    ]);
 
-    // YouTube challenge & anti-blocking options
-    if job.url.contains("youtube.com") || job.url.contains("youtu.be") {
-        args.extend([
-            "--extractor-args".into(),
-            "youtube:player_client=default,web,android".into(),
-        ]);
-    }
-
-    // App-level network settings (settings page): cap + proxy.
+    // App-level speed cap (settings page).
     if let Some(limit) = cfg.speed_limit.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         args.extend(["--limit-rate".into(), limit.to_string()]);
     }
-    if let Some(proxy) = cfg.proxy.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        args.extend(["--proxy".into(), proxy.to_string()]);
-    }
 
-    // JavaScript runtime for YouTube and streaming n-challenge / signature solver
-    if let Some(ref js) = find_js_runtime() {
-        let name = js.file_stem().and_then(|s| s.to_str()).unwrap_or("node");
-        args.extend(["--js-runtimes".into(), format!("{name}:{}", js.display())]);
-    }
-
-    // Cookie session management: prioritize domain-specific cookie file, then global cookies.txt, then browser extraction
-    let mut cookie_path: Option<PathBuf> = None;
-    if let Some(host) = job.url.split("://").nth(1).and_then(|s| s.split('/').next()).and_then(|s| s.split(':').next()) {
-        let host_clean: String = host.chars().map(|c| if c.is_alphanumeric() || c == '.' || c == '-' { c } else { '_' }).collect();
-        let domain_file = mdm_core::data_dir().join("cookies").join(format!("{host_clean}.txt"));
-        if domain_file.is_file() {
-            cookie_path = Some(domain_file);
-        }
-    }
-    if cookie_path.is_none() {
-        let global_file = mdm_core::data_dir().join("cookies.txt");
-        if global_file.is_file() {
-            cookie_path = Some(global_file);
-        }
-    }
-
-    if let Some(p) = cookie_path {
-        args.extend(["--cookies".into(), p.display().to_string()]);
+    // Cookies the browser extension sent with this very job, else (opt-in)
+    // the ones of a local browser profile.
+    let cookies = cookie_file(&job.id);
+    if cookies.is_file() {
+        args.extend(["--cookies".into(), cookies.display().to_string()]);
     } else {
         let browser = cfg.ytdlp_cookies_from_browser.trim();
         if !browser.is_empty() && browser != "none" {
@@ -768,6 +610,132 @@ fn build_args(job: &Job, offload: bool, cfg: &Config, embed_thumbnail: bool) -> 
         }
     }
 
+    // `--` ends option parsing: whatever follows is only ever a URL.
+    args.push("--".into());
     args.push(job.url.clone());
     args
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mdm_core::JobKind;
+
+    fn job(url: &str, kind: JobKind) -> Job {
+        Job::new(url, kind, std::env::temp_dir(), "best".into())
+    }
+
+    fn value_after<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
+        args.iter().position(|a| a == flag).map(|i| args[i + 1].as_str())
+    }
+
+    #[test]
+    fn url_is_always_the_last_argument_after_a_separator() {
+        for kind in [JobKind::Video, JobKind::Audio] {
+            let hostile = "--exec=calc.exe";
+            let args = build_args(&job(hostile, kind), true, &Config::default(), true);
+            assert_eq!(args[args.len() - 2..], ["--".to_string(), hostile.to_string()]);
+            assert_eq!(args.iter().filter(|a| *a == "--").count(), 1);
+        }
+    }
+
+    #[test]
+    fn proxy_errors_are_explained() {
+        let mut cfg = Config::default();
+        // As yt-dlp 2026.12.12 prints them, with and without --impersonate.
+        let refused = [
+            "('Unable to connect to proxy', RemoteDisconnected('Remote end closed connection without response')) (caused by ProxyError(",
+            "('Unable to connect to proxy', OSError('Tunnel connection failed: 403 Forbidden')) (caused by ProxyError(",
+            "curl: (56) Proxy CONNECT aborted. See",
+            "curl: (7) CONNECT tunnel failed, response 403. See",
+        ];
+        let dead = [
+            "('Unable to connect to proxy', NewConnectionError(\"HTTPSConnection(host='127.0.0.1', port=9): Failed to establish a new connection\")) (caused by ProxyError(",
+            "curl: (7) Failed to connect to example.com:443 over proxy 127.0.0.1 after 10 ms: Could not connect to server.",
+        ];
+        let login = [
+            "('Unable to connect to proxy', OSError('Tunnel connection failed: 407 Proxy Authentication Required')) (caused by ProxyError(",
+            "curl: (7) CONNECT tunnel failed, response 407. See",
+        ];
+        for (raw, part) in refused.map(|r| (r, "refused")).into_iter().chain(dead.map(|r| (r, "does not answer"))).chain(login.map(|r| (r, "login"))) {
+            let text = explain(raw.into(), &cfg);
+            let (first, rest) = text.split_once('\n').expect(raw);
+            assert!(first.starts_with("Your proxy") && first.contains(part), "{text}");
+            assert_eq!(rest, raw);
+        }
+        cfg.proxy = Some("http://10.0.0.1:3128".into());
+        assert!(explain(refused[0].into(), &cfg).starts_with("The proxy in mDm's settings refused"));
+        for other in ["HTTP Error 403: Forbidden", "('Connection aborted.', RemoteDisconnected('x'))"] {
+            assert_eq!(explain(other.into(), &cfg), other);
+        }
+    }
+
+    #[test]
+    fn certificates_are_checked_unless_opted_out() {
+        let j = job("https://a.com/v", JobKind::Video);
+        let mut cfg = Config::default();
+        let has = |cfg: &Config| {
+            build_args(&j, false, cfg, false).iter().any(|a| a == "--no-check-certificates")
+        };
+        assert!(!has(&cfg));
+        cfg.ytdlp_no_check_certificates = true;
+        assert!(has(&cfg));
+    }
+
+    #[test]
+    fn network_settings_are_passed_on() {
+        let cfg = Config {
+            proxy: Some("socks5://127.0.0.1:9050".into()),
+            speed_limit: Some("5M".into()),
+            ..Config::default()
+        };
+        let args = build_args(&job("https://a.com/v", JobKind::Video), false, &cfg, false);
+        assert_eq!(value_after(&args, "--proxy"), Some("socks5://127.0.0.1:9050"));
+        assert_eq!(value_after(&args, "--limit-rate"), Some("5M"));
+        assert_eq!(value_after(&args, "--external-downloader"), None);
+    }
+
+    fn collect(chunks: &[&[u8]]) -> (Vec<JobPatch>, Option<PathBuf>) {
+        let j = job("https://a.com/v", JobKind::Video);
+        let (ctx, mut rx) = EngineCtx::detached(Config::default());
+        let mut out = OutputReader::new(&j, &ctx);
+        for c in chunks {
+            out.push(c);
+        }
+        out.finish();
+        let path = out.final_path.take();
+        let mut patches = Vec::new();
+        while let Ok(mdm_core::RunnerMsg::Patch { patch: p, .. }) = rx.try_recv() {
+            patches.push(p);
+        }
+        (patches, path)
+    }
+
+    #[test]
+    fn progress_reports_real_byte_counts() {
+        let (patches, _) = collect(&[b"[download]  50.0% of   10.00MiB at    1.00MiB/s ETA 00:05\r"]);
+        assert_eq!(patches.len(), 1);
+        assert_eq!(patches[0].total_bytes, Some(10 * 1024 * 1024));
+        assert_eq!(patches[0].downloaded_bytes, Some(5 * 1024 * 1024));
+    }
+
+    #[test]
+    fn characters_split_across_reads_survive() {
+        let bytes = "mdm_title:日本語\n".as_bytes();
+        let (patches, _) = collect(&[&bytes[..11], &bytes[11..]]);
+        assert_eq!(patches[0].title.as_deref(), Some("日本語"));
+    }
+
+    #[test]
+    fn last_line_without_newline_counts() {
+        let p = std::env::temp_dir().join("clip.mp4");
+        let (_, path) = collect(&[p.to_str().unwrap().as_bytes()]);
+        assert_eq!(path, Some(p));
+    }
+
+    #[tokio::test]
+    async fn probe_refuses_options_before_looking_for_a_binary() {
+        let err = probe("--exec=x:", &Config::default(), &[], Duration::from_secs(1)).await;
+        assert!(matches!(err, Err(mdm_core::Error::Invalid(_))));
+    }
 }

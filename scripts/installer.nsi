@@ -3,7 +3,10 @@ Unicode True
 
 !define PRODUCT_NAME "mDm Media Download Manager"
 !define PRODUCT_SHORT_NAME "mDm"
-!define PRODUCT_VERSION "0.1.0-alpha.4"
+; package-windows.ps1 passes the version from Cargo.toml.
+!ifndef PRODUCT_VERSION
+    !error "Run scripts\package-windows.ps1 instead of compiling this file directly."
+!endif
 !define PRODUCT_PUBLISHER "mDm Project"
 !define PRODUCT_WEB_SITE "https://github.com/habitual69/mdm"
 !define MAIN_EXE "mDm Media Download Manager.exe"
@@ -22,8 +25,8 @@ SetCompressor /SOLID lzma
 
 ; Interface Settings
 !define MUI_ABORTWARNING
-!define MUI_ICON "..\mdm-app\src-tauri\icons\icon.ico"
-!define MUI_UNICON "..\mdm-app\src-tauri\icons\icon.ico"
+!define MUI_ICON "..\mdm-app\icons\icon.ico"
+!define MUI_UNICON "..\mdm-app\icons\icon.ico"
 
 ; Installer Pages
 !insertmacro MUI_PAGE_WELCOME
@@ -55,55 +58,17 @@ Function OpenExtensionFolder
 FunctionEnd
 
 ; ---------------------------------------------------------------------------
-; Helper function to check and install WebView2 Runtime if missing
+; Stop what runs from the installation folder (and its children). Programs with
+; the same name elsewhere, such as the user's own aria2c, are left alone.
 ; ---------------------------------------------------------------------------
-Function EnsureWebView2
-    DetailPrint "Checking Microsoft Edge WebView2 Runtime..."
-    
-    ; Check 64-bit and 32-bit registry paths for WebView2
-    ReadRegStr $0 HKLM "SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-F552-44E6-B609-64643E1682A0}" "pv"
-    ${If} $0 == ""
-        ReadRegStr $0 HKLM "SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-F552-44E6-B609-64643E1682A0}" "pv"
-    ${EndIf}
-    ${If} $0 == ""
-        ReadRegStr $0 HKCU "Software\Microsoft\EdgeUpdate\Clients\{F3017226-F552-44E6-B609-64643E1682A0}" "pv"
-    ${EndIf}
-
-    ${If} $0 != ""
-        DetailPrint "Microsoft Edge WebView2 Runtime is already installed ($0)."
-    ${Else}
-        DetailPrint "WebView2 Runtime not found. Installing via bundled bootstrapper..."
-        ${If} ${FileExists} "$INSTDIR\bin\MicrosoftEdgeWebview2Setup.exe"
-            ExecWait '"$INSTDIR\bin\MicrosoftEdgeWebview2Setup.exe" /silent /install' $1
-            DetailPrint "WebView2 installer finished with exit code $1."
-        ${Else}
-            DetailPrint "MicrosoftEdgeWebview2Setup.exe not found; proceeding..."
-        ${EndIf}
-    ${EndIf}
-FunctionEnd
-
-; ---------------------------------------------------------------------------
-; Helper function to check and update yt-dlp and aria2c if network is available
-; ---------------------------------------------------------------------------
-Function UpdateEnginesIfOnline
-    DetailPrint "Checking for yt-dlp updates..."
-    ${If} ${FileExists} "$INSTDIR\bin\mdm.exe"
-        nsExec::ExecToLog '"$INSTDIR\bin\mdm.exe" setup --force --only yt-dlp'
-        Pop $1
-        DetailPrint "yt-dlp update check completed (exit $1)."
-    ${ElseIf} ${FileExists} "$INSTDIR\bin\yt-dlp.exe"
-        nsExec::ExecToLog '"$INSTDIR\bin\yt-dlp.exe" -U'
-        Pop $1
-        DetailPrint "yt-dlp update check completed (exit $1)."
-    ${EndIf}
-
-    DetailPrint "Checking for aria2c updates..."
-    ${If} ${FileExists} "$INSTDIR\bin\mdm.exe"
-        nsExec::ExecToLog '"$INSTDIR\bin\mdm.exe" setup --force --only aria2c'
-        Pop $2
-        DetailPrint "aria2c update check completed (exit $2)."
-    ${EndIf}
-FunctionEnd
+!macro StopRunning
+    DetailPrint "Closing running instances of ${PRODUCT_NAME}..."
+    System::Call 'kernel32::SetEnvironmentVariable(t "MDM_INSTDIR", t "$INSTDIR\")'
+    ; Sysnative: a 32-bit PowerShell does not see the paths of 64-bit programs.
+    nsExec::Exec `"$WINDIR\Sysnative\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -Command "Get-Process | Where-Object { $$_.Path -and $$_.Path.StartsWith($$env:MDM_INSTDIR, 'OrdinalIgnoreCase') -and $$_.Name -ne 'uninstall' } | ForEach-Object { taskkill.exe /F /T /PID $$_.Id }"`
+    Pop $0
+    Sleep 800
+!macroend
 
 ; ---------------------------------------------------------------------------
 ; Main Installation Section
@@ -111,42 +76,31 @@ FunctionEnd
 Section "MainSection" SEC01
     SetShellVarContext current
 
-    ; Terminate any existing running instances before upgrading / installing
-    DetailPrint "Checking for running instances of ${PRODUCT_NAME}..."
-    nsExec::Exec 'taskkill /F /IM "${MAIN_EXE}" /T'
-    nsExec::Exec 'taskkill /F /IM "mdm-app.exe" /T'
-    nsExec::Exec 'taskkill /F /IM "mdm.exe" /T'
-    nsExec::Exec 'taskkill /F /IM "aria2c.exe" /T'
-    nsExec::Exec 'taskkill /F /IM "yt-dlp.exe" /T'
-    Sleep 800
+    !insertmacro StopRunning
 
     SetOutPath "$INSTDIR"
     SetOverwrite on
 
     ; 1. Root application files
     File "..\dist\package\${MAIN_EXE}"
-    File "..\dist\package\WebView2Loader.dll"
-    File /oname=app-icon.ico "..\mdm-app\src-tauri\icons\icon.ico"
+    File /oname=app-icon.ico "..\mdm-app\icons\icon.ico"
 
     ; 2. Bundled dependencies
     SetOutPath "$INSTDIR\bin"
-    File /nonfatal "..\dist\package\bin\yt-dlp.exe"
-    File /nonfatal "..\dist\package\bin\aria2c.exe"
-    File /nonfatal "..\dist\package\bin\mdm.exe"
-    File /nonfatal "..\dist\package\bin\ffmpeg.exe"
-    File /nonfatal "..\dist\package\bin\ffprobe.exe"
-    File /nonfatal "..\dist\package\bin\MicrosoftEdgeWebview2Setup.exe"
-    File /nonfatal "..\dist\package\bin\WebView2Loader.dll"
+    File "..\dist\package\bin\yt-dlp.exe"
+    File "..\dist\package\bin\aria2c.exe"
+    File "..\dist\package\bin\mdm.exe"
+    File "..\dist\package\bin\ffmpeg.exe"
+    File "..\dist\package\bin\ffprobe.exe"
 
     ; 3. Bundled browser extension
     SetOutPath "$INSTDIR\extension"
     File /r "..\dist\package\extension\*.*"
 
-    ; 4. Run WebView2 validation
-    Call EnsureWebView2
-
-    ; 5. Check for updated yt-dlp and aria2 if network available
-    Call UpdateEnginesIfOnline
+    ; 4. Versions up to 0.1.0-alpha.4 needed WebView2
+    Delete "$INSTDIR\WebView2Loader.dll"
+    Delete "$INSTDIR\bin\WebView2Loader.dll"
+    Delete "$INSTDIR\bin\MicrosoftEdgeWebview2Setup.exe"
 
     ; 5. Create Start Menu Shortcuts
     SetOutPath "$INSTDIR"
@@ -185,13 +139,7 @@ Section "Uninstall"
     SetShellVarContext current
 
     ; 1. Terminate running application and background engines
-    DetailPrint "Closing running instances of ${PRODUCT_NAME}..."
-    nsExec::Exec 'taskkill /F /IM "${MAIN_EXE}" /T'
-    nsExec::Exec 'taskkill /F /IM "mdm-app.exe" /T'
-    nsExec::Exec 'taskkill /F /IM "mdm.exe" /T'
-    nsExec::Exec 'taskkill /F /IM "aria2c.exe" /T'
-    nsExec::Exec 'taskkill /F /IM "yt-dlp.exe" /T'
-    Sleep 1200
+    !insertmacro StopRunning
 
     ; 2. Remove shortcuts
     Delete "$DESKTOP\${PRODUCT_NAME}.lnk"
@@ -199,20 +147,28 @@ Section "Uninstall"
     Delete "$SMPROGRAMS\${PRODUCT_NAME}\Uninstall ${PRODUCT_NAME}.lnk"
     RMDir "$SMPROGRAMS\${PRODUCT_NAME}"
 
-    ; 3. Clean up application directories completely
-    RMDir /r "$INSTDIR\bin"
-    RMDir /r "$INSTDIR\extension"
+    ; 3. Remove what was installed, and nothing else: the user may have chosen a
+    ; folder that holds other things. RMDir without /r only removes empty folders.
+    Delete "$INSTDIR\bin\yt-dlp.exe"
+    Delete "$INSTDIR\bin\aria2c.exe"
+    Delete "$INSTDIR\bin\mdm.exe"
+    Delete "$INSTDIR\bin\ffmpeg.exe"
+    Delete "$INSTDIR\bin\ffprobe.exe"
+    Delete "$INSTDIR\bin\MicrosoftEdgeWebview2Setup.exe"
+    Delete "$INSTDIR\bin\WebView2Loader.dll" ; installed by 0.1.0-alpha.4 and older
+    RMDir "$INSTDIR\bin"
+    !include "..\dist\uninstall-extension.nsh"
+    RMDir "$INSTDIR\extension\icons"
+    RMDir "$INSTDIR\extension"
     Delete "$INSTDIR\${MAIN_EXE}"
     Delete "$INSTDIR\WebView2Loader.dll"
     Delete "$INSTDIR\app-icon.ico"
     Delete "$INSTDIR\uninstall.exe"
-    RMDir /r "$INSTDIR"
-
-    ; Schedule background self-cleanup for uninstall.exe and $INSTDIR if anything remains
-    IfFileExists "$INSTDIR" 0 +2
-        Exec '"$SYSDIR\cmd.exe" /c ping 127.0.0.1 -n 2 >nul & rmdir /s /q "$INSTDIR"'
+    RMDir "$INSTDIR"
 
     ; 4. Remove registry keys
     DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\mDm"
     DeleteRegKey HKCU "Software\mDm"
+    ; "Launch at login" of the app's settings
+    DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "mDm"
 SectionEnd

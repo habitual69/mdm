@@ -99,13 +99,6 @@ html, body {
   letter-spacing: .25px;
 }
 
-.titlebar-center {
-  flex: 1;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-}
-
 /* topbar speed & progress indicator */
 .tb-transfer-btn {
   display: inline-flex;
@@ -402,39 +395,6 @@ html, body {
   width: 100%;
   height: 140px;
   display: block;
-}
-
-.titlebar-controls {
-  display: flex;
-  align-items: stretch;
-  height: 100%;
-  -webkit-app-region: no-drag;
-}
-
-.tb-btn {
-  width: 44px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  background: transparent;
-  border: 0;
-  color: var(--muted);
-  cursor: pointer;
-  transition: background .12s, color .12s;
-  padding: 0;
-  -webkit-app-region: no-drag;
-}
-.tb-btn svg {
-  width: 13px;
-  height: 13px;
-}
-.tb-btn:hover {
-  background: var(--line-soft);
-  color: var(--text);
-}
-.tb-btn.tb-close:hover {
-  background: #e81123;
-  color: #ffffff;
 }
 
 .app {
@@ -3261,4 +3221,10 @@ select option {
   .ext-steps-grid {
     grid-template-columns: 1fr;
   }
+}
+
+/* Keyboard focus is always visible, whatever a component resets above. */
+:focus-visible {
+  outline: 2px solid var(--accent-2) !important;
+  outline-offset: 2px;
 }

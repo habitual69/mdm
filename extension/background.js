@@ -1,260 +1,307 @@
 // mDm (Media Download Manager) — Background Service Worker
 "use strict";
 
-const MDM_API_BASE = "http://127.0.0.1:5757";
+importScripts("shared.js");
 
-// In-memory store for media detected on tabs: tabId -> Map(url -> mediaItem)
-const tabMedia = new Map();
+const DEFAULT_BASE = "http://127.0.0.1:5757";
 
-// --- IDM-Style Automatic Browser Download Interceptor -----------------------
+const OFFLINE_ERROR = "mDm is not running. Start the mDm app and try again.";
+const TOKEN_ERROR = "mDm refused the connection. Enter the access token in the extension settings.";
 
-const DEFAULT_CAPTURE_EXTENSIONS = 
-  "EXE ZIP RAR 7Z ISO TAR GZ BZ2 XZ MP4 MKV AVI MOV WEBM FLV TS MP3 FLAC WAV M4A AAC OGG OPUS PDF DOC DOCX XLS XLSX PPT PPTX APK DEB RPM DMG MSI APPIMAGE TORRENT";
+const isHttpUrl = (url) => /^https?:\/\//i.test(String(url || ""));
+const isDownloadUrl = (url) => /^(https?|ftp):\/\/|^magnet:\?/i.test(String(url || "").trim());
+const { safeDecode, extensionOf, groupOf, nameFromUrl } = Mdm;
 
-let interceptEnabled = true;
-let showDialogEnabled = true;
-let captureExtensionSet = new Set(DEFAULT_CAPTURE_EXTENSIONS.toLowerCase().split(/\s+/));
-const inFlightUrls = new Set();
+// --- mDm API ----------------------------------------------------------------
+// Every call carries the app's access token. The app hands it out to browser
+// extensions through /api/pair; when it listens on the network it does not,
+// and the user pastes the token into the settings.
 
-// Load settings from storage
-chrome.storage.sync.get(
-  {
-    interceptDownloads: true,
-    showDownloadDialog: true,
-    captureExtensions: DEFAULT_CAPTURE_EXTENSIONS,
-  },
-  (cfg) => {
-    interceptEnabled = cfg.interceptDownloads !== false;
-    showDialogEnabled = cfg.showDownloadDialog !== false;
-    updateCaptureExtensionSet(cfg.captureExtensions);
+// The token must not be readable from content scripts.
+chrome.storage.local.setAccessLevel?.({ accessLevel: "TRUSTED_CONTEXTS" });
+
+/// Where the app listens; another port can be set in the popup.
+async function mdmBase() {
+  const { apiBase } = await chrome.storage.local.get("apiBase");
+  return apiBase || DEFAULT_BASE;
+}
+
+/// "localhost:6000" -> "http://localhost:6000"; "" for the usual place; null if it is no address.
+function parseBase(text) {
+  const raw = String(text || "").trim();
+  if (!raw) return "";
+  try {
+    const url = new URL(/^[a-z]+:\/\//i.test(raw) ? raw : `http://${raw}`);
+    if (!["http:", "https:"].includes(url.protocol) || url.username || url.password) return null;
+    if (!/^[\w.:[\]-]+$/.test(url.hostname)) return null; // Chrome takes "a b" for a name
+    return url.origin === DEFAULT_BASE ? "" : url.origin;
+  } catch {
+    return null;
   }
-);
+}
+
+async function pairToken(base) {
+  const res = await fetch(`${base}/api/pair`, { signal: AbortSignal.timeout(5000) });
+  if (!res.ok) throw new Error(TOKEN_ERROR);
+  const { token } = await res.json();
+  await chrome.storage.local.set({ apiToken: token });
+  return token;
+}
+
+async function mdmFetch(path, { method = "GET", body, timeout = 10000 } = {}) {
+  const base = await mdmBase();
+  const send = (token) =>
+    fetch(base + path, {
+      method,
+      headers: {
+        Authorization: `Bearer ${token}`,
+        ...(body === undefined ? {} : { "Content-Type": "application/json" }),
+      },
+      body: body === undefined ? undefined : JSON.stringify(body),
+      signal: AbortSignal.timeout(timeout),
+    });
+  const { apiToken } = await chrome.storage.local.get("apiToken");
+  const res = await send(apiToken || (await pairToken(base)));
+  // The token changes when the app's data folder is reset.
+  return res.status === 401 ? send(await pairToken(base)) : res;
+}
+
+function apiError(err) {
+  return err?.message === TOKEN_ERROR ? TOKEN_ERROR : OFFLINE_ERROR;
+}
+
+// --- Settings ----------------------------------------------------------------
+
+let settings = { ...Mdm.DEFAULTS };
+let captureExtensions = Mdm.parseExtensions(settings.captureExtensions);
+
+function useSettings(values) {
+  settings = { ...settings, ...values };
+  captureExtensions = Mdm.parseExtensions(settings.captureExtensions);
+}
+
+// The worker is restarted for every event: wait for this before using the
+// settings, or the defaults apply.
+const settingsReady = chrome.storage.sync
+  .get(Mdm.DEFAULTS)
+  .then(useSettings)
+  .catch((err) => console.warn("[mDm] Could not load settings:", err));
 
 chrome.storage.onChanged.addListener((changes, area) => {
-  if (area === "sync") {
-    if (changes.interceptDownloads) interceptEnabled = changes.interceptDownloads.newValue;
-    if (changes.showDownloadDialog) showDialogEnabled = changes.showDownloadDialog.newValue;
-    if (changes.captureExtensions) updateCaptureExtensionSet(changes.captureExtensions.newValue);
+  if (area !== "sync") return;
+  for (const [key, { newValue }] of Object.entries(changes)) {
+    if (Object.hasOwn(Mdm.DEFAULTS, key)) useSettings({ [key]: newValue ?? Mdm.DEFAULTS[key] });
   }
 });
 
-function updateCaptureExtensionSet(extString) {
-  const parts = String(extString || DEFAULT_CAPTURE_EXTENSIONS)
-    .toLowerCase()
-    .replace(/[.,;]/g, " ")
-    .trim()
-    .split(/\s+/);
-  captureExtensionSet = new Set(parts.filter(Boolean));
+// --- What a link leads to ------------------------------------------------------
+
+function nameFromDisposition(header) {
+  const text = String(header || "");
+  const encoded = /filename\*\s*=\s*[\w-]*'[^']*'([^;]+)/i.exec(text);
+  if (encoded) return safeDecode(encoded[1].trim());
+  const plain = /filename\s*=\s*(?:"([^"]*)"|([^;]+))/i.exec(text);
+  return plain ? safeDecode((plain[1] ?? plain[2]).trim()) : "";
 }
 
-function extractExtension(url, filename) {
-  let s = (filename || "").trim();
-  if (!s && url) {
-    try {
-      s = new URL(url).pathname.split("/").pop() || "";
-    } catch {
-      s = url.split("?")[0].split("/").pop() || "";
-    }
+/// Ask for the link the way mDm will: without the browser's logins. Only the
+/// start is requested, and some servers refuse HEAD, so this is a GET.
+async function inspect(url) {
+  if (!isHttpUrl(url)) return { reached: false };
+  const stop = new AbortController();
+  const timer = setTimeout(() => stop.abort(), 6000);
+  try {
+    const res = await fetch(url, {
+      credentials: "omit",
+      cache: "no-store",
+      headers: { Range: "bytes=0-0" },
+      signal: stop.signal,
+    });
+    const type = (res.headers.get("content-type") || "").toLowerCase();
+    const total = /\/(\d+)$/.exec(res.headers.get("content-range") || "");
+    return {
+      reached: true,
+      ok: res.ok,
+      html: /text\/html|application\/xhtml/.test(type),
+      type,
+      size: total ? Number(total[1]) : res.status === 206 ? 0 : Number(res.headers.get("content-length")) || 0,
+      filename: nameFromDisposition(res.headers.get("content-disposition")),
+    };
+  } catch {
+    return { reached: false };
+  } finally {
+    clearTimeout(timer);
+    stop.abort(); // the rest of the file is not wanted
   }
-  const clean = s.split(/[?#]/)[0];
-  const m = clean.match(/\.([a-z0-9]{1,8})$/i);
-  return m ? m[1].toLowerCase() : "";
 }
 
-function openDownloadDialog({ url, filename, size, kind, format, referrer, windowId, tabId }) {
+/// "video" for a page with a player, "direct" for a file, "" to let mDm decide.
+function kindOf(url, info) {
+  if (!isHttpUrl(url)) return "";
+  if (Mdm.isMediaSite(url)) return "video";
+  const group = groupOf(nameFromUrl(url));
+  if (group === "magnet") return "";
+  if (/\.(m3u8|mpd)$/i.test(nameFromUrl(url)) || /mpegurl|dash\+xml/.test(info?.type || "")) return "video";
+  if (info?.ok) return info.html ? "video" : "direct";
+  return group ? "direct" : "";
+}
+
+/// The same for a link that is taken for a file. mDm opens torrents itself.
+function fileKind(url, info) {
+  return kindOf(url, info) || (groupOf(nameFromUrl(url)) === "magnet" ? "" : "direct");
+}
+
+/// Known endings and sites need no question to the server.
+async function detectKind(url) {
+  return kindOf(url) || kindOf(url, await inspect(url));
+}
+
+/// Resolves to true once the dialog is on screen.
+async function openDownloadDialog({ url, filename, title, size, kind, format, referrer, windowId, tabId }) {
   const payload = {
     url: url || "",
     filename: filename || "",
+    title: title || "",
     size: size || 0,
     kind: kind || "",
     format: format || "",
     referrer: referrer || "",
   };
 
-  const openPopup = () => openDialogWindow(payload, windowId);
-
-  const tryTab = (id) => {
-    if (id == null) {
-      openPopup();
-      return;
-    }
-    try {
-      chrome.tabs.sendMessage(
-        id,
-        { action: "SHOW_DOWNLOAD_DIALOG", payload },
-        { frameId: 0 },
-        (res) => {
-          if (chrome.runtime.lastError || !res || !res.ok) openPopup();
-        }
-      );
-    } catch (_) {
-      openPopup();
-    }
-  };
-
-  if (tabId != null) {
-    tryTab(tabId);
-    return;
-  }
-
-  // Browser-level download interception has no tab id. Show the dialog in the
-  // tab the user is looking at; restricted pages fall back to the popup window.
-  chrome.tabs.query({ active: true, lastFocusedWindow: true }, (tabs) => {
-    if (chrome.runtime.lastError || !tabs || !tabs.length) {
-      openPopup();
-      return;
-    }
-    tryTab(tabs[0].id);
-  });
+  if (await showDialogInTab(tabId, payload)) return true;
+  return openDialogWindow(payload, windowId);
 }
 
-function openDialogWindow(payload, windowId) {
-  const dialogUrl = chrome.runtime.getURL(
-    `dialog.html?url=${encodeURIComponent(payload.url || "")}&filename=${encodeURIComponent(payload.filename || "")}&size=${encodeURIComponent(payload.size || 0)}&kind=${encodeURIComponent(payload.kind || "")}&format=${encodeURIComponent(payload.format || "")}&referrer=${encodeURIComponent(payload.referrer || "")}`
-  );
+async function showDialogInTab(tabId, payload) {
+  try {
+    // Browser-level interception has no tab id: use the tab the user sees.
+    const id = tabId ?? (await chrome.tabs.query({ active: true, lastFocusedWindow: true }))[0]?.id;
+    if (id == null) return false;
+    const res = await chrome.tabs.sendMessage(id, { action: "SHOW_DOWNLOAD_DIALOG", payload }, { frameId: 0 });
+    return !!res?.ok;
+  } catch {
+    return false; // restricted page: no content script there
+  }
+}
 
-  const w = 580;
-  const h = 460;
-
-  const createDialogWindow = (curWin) => {
+async function openDialogWindow(payload, windowId) {
+  const url = chrome.runtime.getURL("dialog.html?" + new URLSearchParams(payload));
+  const width = 520;
+  const height = 480;
+  try {
+    const near =
+      (windowId && (await chrome.windows.get(windowId).catch(() => null))) ||
+      (await chrome.windows.getLastFocused().catch(() => null));
     let left = 200;
     let top = 150;
-    if (curWin && typeof curWin.left === "number" && typeof curWin.width === "number") {
-      left = Math.max(0, Math.round(curWin.left + (curWin.width - w) / 2));
-      top = Math.max(0, Math.round(curWin.top + (curWin.height - h) / 2));
+    if (typeof near?.left === "number" && typeof near.width === "number") {
+      left = Math.max(0, Math.round(near.left + (near.width - width) / 2));
+      top = Math.max(0, Math.round(near.top + (near.height - height) / 2));
     }
-
-    try {
-      chrome.windows.create(
-        {
-          url: dialogUrl,
-          type: "popup",
-          width: w,
-          height: h,
-          left,
-          top,
-          focused: true,
-        },
-        (win) => {
-          const createErr = chrome.runtime.lastError;
-          if (createErr || !win) {
-            console.warn("[mDm] chrome.windows.create popup failed, falling back to tab:", createErr);
-            chrome.tabs.create({ url: dialogUrl });
-          }
-        }
-      );
-    } catch (err) {
-      console.warn("[mDm] Exception during chrome.windows.create, opening tab fallback:", err);
-      chrome.tabs.create({ url: dialogUrl });
-    }
-  };
-
-  if (windowId) {
-    chrome.windows.get(windowId, (win) => {
-      const _ = chrome.runtime.lastError;
-      if (win) {
-        createDialogWindow(win);
-      } else {
-        chrome.windows.getLastFocused({ populate: false }, (lastWin) => {
-          const __ = chrome.runtime.lastError;
-          createDialogWindow(lastWin);
-        });
-      }
-    });
-  } else if (chrome.windows?.getLastFocused) {
-    chrome.windows.getLastFocused({ populate: false }, (win) => {
-      const _ = chrome.runtime.lastError;
-      createDialogWindow(win);
-    });
-  } else {
-    chrome.tabs.create({ url: dialogUrl });
+    return !!(await chrome.windows.create({ url, type: "popup", width, height, left, top, focused: true }));
+  } catch (err) {
+    console.warn("[mDm] Popup window failed, using a tab:", err);
+    return chrome.tabs.create({ url }).then(() => true, () => false);
   }
 }
 
-// CSS for the in-page modal, loaded once and reused per tab.
-let dialogCssCache = null;
-function getDialogCss() {
-  if (dialogCssCache) return dialogCssCache;
-  dialogCssCache = fetch(chrome.runtime.getURL("dialog.css"))
-    .then((r) => r.text())
-    .then((css) => ({ ok: true, css }))
-    .catch((err) => {
-      dialogCssCache = null;
-      return { ok: false, error: String(err) };
-    });
-  return dialogCssCache;
+// Styles for what the page script shows. They live in a shadow root, so the
+// page's own styles and these do not touch each other.
+const STYLES = ["content.css", "dialog.css"];
+async function getStyle(file) {
+  if (!STYLES.includes(file)) return { ok: false };
+  const res = await fetch(chrome.runtime.getURL(file));
+  return { ok: true, css: await res.text() };
 }
 
-// Intercept browser downloads when filename and mime are determined
+// --- Browser downloads -----------------------------------------------------------
+// The browser's copy is cancelled only once mDm has the job (or its dialog is
+// open); otherwise the browser keeps it.
 chrome.downloads.onDeterminingFilename.addListener((item, suggest) => {
-  if (!interceptEnabled) {
-    suggest();
-    return;
-  }
-
-  // Skip blob, data URLs, or extension URLs
-  if (!item.url || item.url.startsWith("blob:") || item.url.startsWith("data:") || item.url.startsWith("chrome-extension:")) {
-    suggest();
-    return;
-  }
-
-  // Prevent re-intercepting downloads created or triggered by mDm
-  if (inFlightUrls.has(item.url) || (item.finalUrl && inFlightUrls.has(item.finalUrl))) {
-    suggest();
-    return;
-  }
-
-  const targetUrl = item.finalUrl || item.url;
-  const filename = item.filename || "";
-  const ext = extractExtension(targetUrl, filename);
-  const mime = (item.mime || "").toLowerCase();
-
-  const isMatchedExt = ext && captureExtensionSet.has(ext);
-  const isMatchedMime = mime.includes("application/x-msdownload") ||
-                        (mime.includes("application/octet-stream") && ext && captureExtensionSet.has(ext)) ||
-                        mime.includes("application/zip") ||
-                        mime.includes("application/x-7z-compressed") ||
-                        mime.includes("application/x-rar-compressed");
-
-  if (!isMatchedExt && !isMatchedMime) {
-    suggest();
-    return;
-  }
-
-  // Match found! Cancel native Chrome download
-  chrome.downloads.cancel(item.id, () => {
-    chrome.downloads.erase({ id: item.id });
-  });
-
-  // Track in-flight to prevent duplicate intercept loops
-  inFlightUrls.add(item.url);
-  if (item.finalUrl) inFlightUrls.add(item.finalUrl);
-  setTimeout(() => {
-    inFlightUrls.delete(item.url);
-    if (item.finalUrl) inFlightUrls.delete(item.finalUrl);
-  }, 10000);
-
-  if (showDialogEnabled) {
-    openDownloadDialog({
-      url: targetUrl,
-      filename: filename,
-      size: item.fileSize || 0,
-      referrer: item.referrer || "",
-    });
-  } else {
-    let kind = "direct";
-    if (mime.includes("video") || ["mp4", "mkv", "webm", "avi", "mov", "flv"].includes(ext)) {
-      kind = "video";
-    } else if (mime.includes("audio") || ["mp3", "flac", "wav", "m4a", "aac", "ogg"].includes(ext)) {
-      kind = "audio";
-    }
-    sendDownloadToMdm({ url: targetUrl, title: filename, kind }).then((res) => {
-      if (res.ok) {
-        showNotification("mDm Intercepted Download", `Downloading: ${filename || targetUrl}`);
+  // Started by this extension as a fallback.
+  if (item.byExtensionId === chrome.runtime.id) return false;
+  interceptDownload(item)
+    .catch((err) => {
+      console.warn("[mDm] Interception failed:", err);
+      return false;
+    })
+    .then(async (taken) => {
+      if (taken) {
+        await chrome.downloads.cancel(item.id).catch(() => {});
+        await chrome.downloads.erase({ id: item.id }).catch(() => {});
       }
+      suggest();
     });
-  }
+  return true; // suggest() is called later
 });
+
+const FILE_TYPES = ["x-msdownload", "zip", "x-7z-compressed", "x-rar-compressed", "vnd.rar"].map((t) => `application/${t}`);
+
+function shouldCapture(item) {
+  const ext = extensionOf(item.filename) || extensionOf(nameFromUrl(item.finalUrl || item.url));
+  return captureExtensions.has(ext) || FILE_TYPES.includes((item.mime || "").toLowerCase());
+}
+
+/// Resolves to true when mDm has taken the download.
+async function interceptDownload(item) {
+  await settingsReady;
+  const url = item.finalUrl || item.url;
+  if (!settings.interceptDownloads || !isHttpUrl(url) || !shouldCapture(item)) return false;
+  if (!(await checkMdmHealth()).connected) return false;
+
+  // Behind a login only the browser gets the file; mDm would get an error or
+  // the login page.
+  const info = await inspect(url);
+  if (info.reached && (!info.ok || (info.html && !/html/i.test(item.mime || "")))) return false;
+
+  const filename = String(item.filename || "").split(/[\\/]/).pop();
+  const size = item.fileSize > 0 ? item.fileSize : info.size || 0;
+  const kind = groupOf(filename) === "magnet" ? "" : "direct";
+  const job = { url, filename, size, kind, referrer: item.referrer || "" };
+  if (settings.showDownloadDialog && (await openDownloadDialog(job))) return true;
+
+  const res = await sendDownloadToMdm({ url, title: filename, kind });
+  if (res.ok) showNotification("Downloading with mDm", filename || url);
+  else showNotification("Downloading in the browser instead", res.error);
+  return res.ok;
+}
+
+/// A link click the page script has stopped. `open: true` tells it to follow
+/// the link after all.
+async function downloadLink({ url, filename, download }, tab) {
+  await settingsReady;
+  if (!isDownloadUrl(url)) return { ok: false, open: true };
+  const browser = async () => {
+    // Links marked as download would be shown instead when simply followed.
+    if (!download || !isHttpUrl(url)) return { ok: true, open: true };
+    await chrome.downloads.download({ url });
+    return { ok: true };
+  };
+  if (!(await checkMdmHealth()).connected) return browser();
+  // Many addresses that end like a file are pages about it ("…/blob/a.pdf").
+  const info = await inspect(url);
+  if (info.reached && (!info.ok || info.html)) return browser();
+
+  const name = filename || info.filename || nameFromUrl(url);
+  const kind = fileKind(url, info);
+  if (settings.showDownloadDialog) {
+    const job = { url, filename: name, size: info.size || 0, kind, referrer: tab?.url || "", windowId: tab?.windowId, tabId: tab?.id };
+    if (await openDownloadDialog(job)) return { ok: true, shown: true };
+  }
+  const res = await sendDownloadToMdm({ url, title: name, kind });
+  if (res.ok) return { ok: true, name };
+  await chrome.downloads.download({ url });
+  showNotification("Downloading in the browser instead", res.error);
+  return { ok: true };
+}
+
+/// Something the user pointed at: show the dialog, or add it right away.
+async function startDownload(job) {
+  await settingsReady;
+  if (!isDownloadUrl(job.url)) return { ok: false, error: "This link cannot be downloaded." };
+  if (settings.showDownloadDialog && (await openDownloadDialog(job))) return { ok: true, shown: true };
+  return sendDownloadToMdm({ ...job, title: job.filename || job.title });
+}
 
 // --- Context Menus ---------------------------------------------------------
 
@@ -266,270 +313,257 @@ function setupContextMenus() {
   chrome.contextMenus.removeAll(() => {
     chrome.contextMenus.create({
       id: "mdm_download_link",
-      title: "Download with mDm",
+      title: "Download link with mDm",
       contexts: ["link"],
     });
     chrome.contextMenus.create({
       id: "mdm_download_media",
-      title: "Download media with mDm",
+      title: "Download with mDm",
       contexts: ["video", "audio", "image"],
     });
     chrome.contextMenus.create({
       id: "mdm_download_selection",
-      title: "Download '%s' with mDm",
+      title: "Download “%s” with mDm",
       contexts: ["selection"],
     });
     chrome.contextMenus.create({
       id: "mdm_download_page",
-      title: "Download this video/page with mDm",
+      title: "Download the video on this page with mDm",
       contexts: ["page"],
     });
   });
 }
 
+/// The first link in a piece of selected text, or "".
+function urlFromText(text) {
+  const link = String(text || "").match(/(?:https?|ftp):\/\/[^\s<>"']+|magnet:\?[^\s<>"']+/i);
+  if (link) return link[0].replace(/[).,;!?]+$/, "");
+  const word = String(text || "").trim();
+  return /^[a-z0-9-]+(\.[a-z0-9-]+)*\.[a-z]{2,}(:\d+)?(\/\S*)?$/i.test(word) ? `https://${word}` : "";
+}
+
+function contextMenuTarget(info) {
+  switch (info.menuItemId) {
+    case "mdm_download_link":
+      return { url: info.linkUrl };
+    case "mdm_download_media":
+      if (isHttpUrl(info.srcUrl)) {
+        return { url: info.srcUrl, kind: { video: "video", audio: "audio" }[info.mediaType] || "direct" };
+      }
+      // A blob: source only exists inside the page; yt-dlp reads the page.
+      return info.mediaType === "image" ? { url: "" } : { url: info.frameUrl || info.pageUrl, kind: "video", page: true };
+    case "mdm_download_selection":
+      return { url: urlFromText(info.selectionText) };
+    default:
+      return { url: info.pageUrl, kind: "video", page: true };
+  }
+}
+
 chrome.contextMenus.onClicked.addListener(async (info, tab) => {
-  let url = info.linkUrl || info.srcUrl || info.selectionText || info.pageUrl;
-  if (!url) return;
-  url = url.trim();
-
-  // If selection starts without protocol, prepend https://
-  if (info.selectionText && !/^https?:\/\//i.test(url)) {
-    url = `https://${url}`;
+  await settingsReady;
+  const { url, kind, page } = contextMenuTarget(info);
+  if (!isDownloadUrl(url)) {
+    showNotification("Nothing to download", "mDm found no link that can be downloaded here.");
+    return;
   }
-
-  // Extract a clean filename guess from URL
-  let filename = "";
-  try {
-    const u = new URL(url);
-    filename = decodeURIComponent(u.pathname.split("/").pop() || "");
-  } catch {
-    filename = url.split("?")[0].split("/").pop() || "";
-  }
-  if (!filename && tab?.title) {
-    filename = tab.title;
-  }
-
-  let kind = "direct";
-  if (info.menuItemId === "mdm_download_media") {
-    if (info.mediaType === "video") kind = "video";
-    else if (info.mediaType === "audio") kind = "audio";
-  } else if (info.menuItemId === "mdm_download_page") {
-    kind = "video";
-  }
-
-  // When "Download with mDm" is selected, open the download dialog box
-  if (showDialogEnabled) {
-    openDownloadDialog({
-      url,
-      filename,
-      size: 0,
-      kind,
-      referrer: tab?.url || "",
-      windowId: tab?.windowId,
-      tabId: tab?.id,
-    });
-  } else {
-    const res = await sendDownloadToMdm({ url, title: filename, kind });
-    if (res.ok) {
-      showNotification("mDm Download Started", `Sent to mDm: ${filename || url}`, "start");
-    } else {
-      showNotification("mDm Download Failed", res.error || "Could not connect to mDm daemon at 127.0.0.1:5757", "error");
-    }
-  }
+  const res = await startDownload({
+    url,
+    kind,
+    // The title of this page says nothing about where a link leads.
+    title: page ? tab?.title || "" : "",
+    referrer: tab?.url || "",
+    windowId: tab?.windowId,
+    tabId: tab?.id,
+  });
+  if (!res.ok) showNotification("The download was not added", res.error);
+  else if (!res.shown) showNotification("Downloading with mDm", res.job?.title || nameFromUrl(url) || url);
 });
 
 // --- Stream Sniffer (Web Requests) -----------------------------------------
 
-const MEDIA_REGEX = /\.(mp4|m3u8|mpd|webm|m4s|ts|flv|m4a|mp3|ogg|wav)($|\?)/i;
+// Media seen per tab: tabId -> Map(url -> item). Kept in session storage too,
+// because the browser stops this worker after some seconds without events.
+const tabMedia = new Map();
+const MAX_MEDIA_PER_TAB = 100;
+
+// Tabs that were left before the saved list was read.
+const left = new Set();
+
+const mediaReady = chrome.storage.session
+  .get("tabMedia")
+  .then(({ tabMedia: saved }) => {
+    for (const [tabId, items] of saved || []) {
+      if (left.has(tabId)) continue;
+      const seen = tabMedia.get(tabId) || new Map();
+      for (const item of items) if (!seen.has(item.url)) seen.set(item.url, item);
+      tabMedia.set(tabId, seen);
+    }
+  })
+  .catch(() => {});
+
+let saveTimer = 0;
+function saveTabMedia() {
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(async () => {
+    await mediaReady;
+    const data = [...tabMedia].map(([tabId, items]) => [tabId, [...items.values()]]);
+    chrome.storage.session.set({ tabMedia: data }).catch(() => {});
+  }, 300);
+}
+
+/// "HLS", "MP4", … for something worth listing, else "". Pieces of a stream are
+/// not: they only play together, and their playlist is listed anyway.
+function mediaLabel(url, contentType) {
+  const type = contentType.split(";")[0].trim().toLowerCase();
+  let name = "";
+  try {
+    const { pathname, hostname } = new URL(url);
+    if (Mdm.onSite(hostname, ["googlevideo.com"])) return "";
+    name = pathname;
+  } catch {
+    return "";
+  }
+  const ext = extensionOf(name);
+  if (["ts", "m4s", "vtt", "key", "init"].includes(ext) || type === "video/mp2t" || type === "video/iso.segment") return "";
+  if (ext === "m3u8" || type.includes("mpegurl")) return "HLS";
+  if (ext === "mpd" || type.includes("dash+xml")) return "DASH";
+  const group = groupOf(name);
+  if (type.startsWith("video/") || type.startsWith("audio/")) {
+    return (group === "video" || group === "audio" ? ext : type.split("/")[1].replace(/^x-/, "")).toUpperCase().slice(0, 5);
+  }
+  // A page about a file has its ending too.
+  return (group === "video" || group === "audio") && !type.startsWith("text/") ? ext.toUpperCase() : "";
+}
 
 chrome.webRequest.onHeadersReceived.addListener(
   (details) => {
-    if (details.tabId < 0 || details.method !== "GET") return;
-
-    let isMedia = MEDIA_REGEX.test(details.url);
-    let contentType = "";
-    let contentLength = 0;
-
-    for (const h of details.responseHeaders || []) {
-      const name = h.name.toLowerCase();
-      if (name === "content-type") {
-        contentType = h.value || "";
-        if (contentType.startsWith("video/") || contentType.startsWith("audio/") ||
-            contentType.includes("mpegurl") || contentType.includes("dash+xml")) {
-          isMedia = true;
-        }
-      } else if (name === "content-length") {
-        contentLength = parseInt(h.value, 10) || 0;
-      }
-    }
-
-    if (!isMedia) return;
+    if (details.tabId < 0 || details.method !== "GET" || details.statusCode >= 300) return;
+    const headers = new Map((details.responseHeaders || []).map((h) => [h.name.toLowerCase(), h.value || ""]));
+    const contentType = headers.get("content-type") || "";
+    const label = mediaLabel(details.url, contentType);
+    if (!label) return;
+    // A player asks for parts of a file; the total stands behind the slash.
+    const range = /\/(\d+)$/.exec(headers.get("content-range") || "");
+    const size = Number(range ? range[1] : headers.get("content-length")) || 0;
+    const stream = label === "HLS" || label === "DASH";
+    if (!stream && size > 0 && size < 32768) return; // click sounds and the like
 
     let items = tabMedia.get(details.tabId);
-    if (!items) {
-      items = new Map();
-      tabMedia.set(details.tabId, items);
-    }
-
-    // Ignore tiny chunks or duplicate segment requests
-    if (items.has(details.url)) return;
-    if (contentLength > 0 && contentLength < 32768 && !details.url.includes(".m3u8") && !details.url.includes(".mpd")) {
-      return;
-    }
-
-    const extMatch = details.url.match(/\.([a-z0-9]{2,5})($|\?)/i);
-    const ext = extMatch ? extMatch[1].toUpperCase() : (contentType.split("/")[1] || "VIDEO").toUpperCase();
-
+    if (!items) tabMedia.set(details.tabId, (items = new Map()));
+    if (items.has(details.url) || items.size >= MAX_MEDIA_PER_TAB) return;
     items.set(details.url, {
       url: details.url,
-      type: contentType.startsWith("audio") ? "audio" : "video",
-      ext,
-      contentType,
-      size: contentLength,
-      timestamp: Date.now(),
+      kind: groupOf(nameFromUrl(details.url)) === "audio" || contentType.startsWith("audio/") ? "audio" : "video",
+      label,
+      size: stream ? 0 : size,
     });
-
-    // Update extension badge with count
     updateBadge(details.tabId, items.size);
+    saveTabMedia();
   },
   { urls: ["<all_urls>"] },
-  ["responseHeaders"]
+  ["responseHeaders"],
 );
 
 function updateBadge(tabId, count) {
   if (count > 0) {
-    chrome.action.setBadgeText({ tabId, text: String(count) });
-    chrome.action.setBadgeBackgroundColor({ tabId, color: "#e8934a" });
+    chrome.action.setBadgeText({ tabId, text: String(count) }).catch(() => {}); // tab may be gone
+    chrome.action.setBadgeBackgroundColor({ tabId, color: "#e8934a" }).catch(() => {});
   } else {
-    chrome.action.setBadgeText({ tabId, text: "" });
+    chrome.action.setBadgeText({ tabId, text: "" }).catch(() => {});
   }
 }
 
-chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
-  if (changeInfo.status === "loading") {
-    tabMedia.delete(tabId);
-    updateBadge(tabId, 0);
-  }
+/// At once, not after the saved list is read: the next page may already load.
+function forgetTabMedia(tabId, except) {
+  left.add(tabId);
+  const kept = tabMedia.get(tabId)?.get(except);
+  if (kept) tabMedia.set(tabId, new Map([[except, kept]]));
+  else tabMedia.delete(tabId);
+  saveTabMedia();
+  return kept ? 1 : 0;
+}
+
+chrome.tabs.onUpdated.addListener((tabId, change, tab) => {
+  // A tab that shows nothing but a video has it as its own address.
+  if (change.status === "loading") updateBadge(tabId, forgetTabMedia(tabId, change.url || tab?.url));
 });
 
-chrome.tabs.onRemoved.addListener((tabId) => {
-  tabMedia.delete(tabId);
-});
+chrome.tabs.onRemoved.addListener((tabId) => void forgetTabMedia(tabId));
 
 // --- API Helpers -----------------------------------------------------------
 
 async function checkMdmHealth() {
   try {
-    const res = await fetch(`${MDM_API_BASE}/api/health`, { method: "GET" });
-    if (!res.ok) return { connected: false };
-    const data = await res.json();
-    return {
-      connected: true,
-      version: data.version,
-      queued: data.queued,
-      running: data.running,
-    };
+    const res = await fetch(`${await mdmBase()}/api/health`, { signal: AbortSignal.timeout(2000) });
+    const data = res.ok ? await res.json() : {};
+    if (data.app !== "mdm") return { connected: false };
+    return { connected: true, version: data.version, queued: data.queued, running: data.running };
   } catch (_) {
     return { connected: false };
   }
 }
 
+/// The cookies the browser itself would send to `url`, and no others.
 async function getNetscapeCookiesForUrl(url) {
-  if (!chrome.cookies) return "";
+  if (!isHttpUrl(url)) return "";
   try {
-    const parsed = new URL(url);
-    const cookies = await chrome.cookies.getAll({ url }).catch(() => []);
-    const parts = parsed.hostname.split(".");
-    let domainPattern = parsed.hostname;
-    if (parts.length >= 2) {
-      domainPattern = parts.slice(-2).join(".");
-    }
-    // Remove leading dot to comply with chrome.cookies API specifications
-    domainPattern = domainPattern.replace(/^\./, "");
-    const domainCookies = await chrome.cookies.getAll({ domain: domainPattern }).catch(() => []);
-    const map = new Map();
-    for (const c of [...(cookies || []), ...(domainCookies || [])]) {
-      map.set(`${c.domain}|${c.path}|${c.name}`, c);
-    }
-    if (map.size === 0) return "";
-    const lines = ["# Netscape HTTP Cookie File"];
-    for (const c of map.values()) {
-      const flag = c.domain.startsWith(".") ? "TRUE" : "FALSE";
-      const path = c.path || "/";
-      const secure = c.secure ? "TRUE" : "FALSE";
-      const exp = c.expirationDate ? Math.round(c.expirationDate) : 0;
-      lines.push(`${c.domain}\t${flag}\t${path}\t${secure}\t${exp}\t${c.name}\t${c.value}`);
-    }
-    return lines.join("\n");
+    const cookies = await chrome.cookies.getAll({ url });
+    const lines = cookies
+      .map((c) => [
+        c.domain,
+        c.hostOnly ? "FALSE" : "TRUE",
+        c.path || "/",
+        c.secure ? "TRUE" : "FALSE",
+        c.expirationDate ? Math.round(c.expirationDate) : 0,
+        c.name,
+        c.value,
+      ])
+      .filter((fields) => !fields.some((f) => /[\t\r\n]/.test(String(f))))
+      .map((fields) => fields.join("\t"));
+    return lines.length ? ["# Netscape HTTP Cookie File", ...lines].join("\n") : "";
   } catch (e) {
     console.warn("[mDm] Cookie extraction failed:", e);
     return "";
   }
 }
 
-async function sendDownloadToMdm({ url, kind, format, title, cookies, output_dir, downloadLater }) {
+async function sendDownloadToMdm({ url, kind, format, title, named, output_dir, downloadLater }) {
+  url = String(url || "").trim();
+  if (!isDownloadUrl(url)) return { ok: false, error: "This link cannot be downloaded." };
+  if (!(await checkMdmHealth()).connected) return { ok: false, error: OFFLINE_ERROR };
+  kind = kind || (await detectKind(url));
+  // The title becomes the name of a file: "get" or a page title would be
+  // worse than the name the server gives.
+  if (kind === "direct" && !named && !extensionOf(title)) title = "";
   try {
-    let finalKind = kind;
-    if (!finalKind) {
-      const checkStr = `${title || ""} ${url}`.toLowerCase();
-      if (checkStr.match(/\.(exe|deb|rpm|apk|msi|appimage|zip|7z|tar|gz|bz2|xz|iso|img|bin|pdf|doc|docx|csv|xls|xlsx)(\?|&|\s|$)/)) {
-        finalKind = "direct";
-      }
-    }
-    let cookieData = cookies;
-    if (!cookieData) {
-      cookieData = await getNetscapeCookiesForUrl(url);
-    }
-    const payload = {
-      url: url.trim(),
-      kind: finalKind || undefined,
-      format: format || undefined,
-      title: title || undefined,
-      cookies: cookieData || undefined,
-      output_dir: output_dir || undefined,
-    };
-    const res = await fetch(`${MDM_API_BASE}/api/jobs`, {
+    const res = await mdmFetch("/api/jobs", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
+      body: {
+        url,
+        kind: kind || undefined,
+        format: format || undefined,
+        title: title || undefined,
+        // Only yt-dlp jobs can use them.
+        cookies: (kind !== "direct" && (await getNetscapeCookiesForUrl(url))) || undefined,
+        output_dir: output_dir || undefined,
+        paused: !!downloadLater,
+      },
     });
-
-    if (res.ok) {
-      const job = await res.json();
-      if (downloadLater && job?.id) {
-        try {
-          await fetch(`${MDM_API_BASE}/api/jobs/${job.id}/pause`, { method: "POST" });
-        } catch (_) {}
-      }
-      return { ok: true, job };
-    } else {
-      const text = await res.text();
-      return { ok: false, error: text || `HTTP ${res.status}` };
-    }
+    if (res.ok) return { ok: true, job: await res.json() };
+    return { ok: false, error: (await res.text()) || `HTTP ${res.status}` };
   } catch (err) {
-    return {
-      ok: false,
-      error: "mDm desktop app is not reachable. Please ensure mDm is running on 127.0.0.1:5757.",
-    };
+    return { ok: false, error: apiError(err) };
   }
 }
 
-async function probeUrlHeaders(url) {
+/// Bring the app window to the front, or open the web UI of a headless mDm.
+async function openApp() {
   try {
-    const res = await fetch(url, { method: "HEAD", redirect: "follow" });
-    const contentLength = parseInt(res.headers.get("content-length") || "0", 10) || 0;
-    const contentType = res.headers.get("content-type") || "";
-    const disposition = res.headers.get("content-disposition") || "";
-    let filename = "";
-    if (disposition) {
-      const match = disposition.match(/filename\*?=(?:UTF-8'')?["']?([^"';]+)["']?/i);
-      if (match && match[1]) {
-        filename = decodeURIComponent(match[1]);
-      }
-    }
-    return { ok: true, size: contentLength, contentType, filename };
+    const res = await mdmFetch("/api/window/show", { method: "POST" });
+    if (!res.ok) await chrome.tabs.create({ url: `${await mdmBase()}/` });
+    return { ok: true };
   } catch (err) {
-    return { ok: false, error: String(err) };
+    return { ok: false, error: apiError(err) };
   }
 }
 
@@ -538,6 +572,10 @@ async function probeUrlHeaders(url) {
 // so we read the page's player data or ask yt-dlp for format sizes.
 
 const mediaSizeCache = new Map();
+function cacheMediaSize(key, value) {
+  if (mediaSizeCache.size >= 100) mediaSizeCache.delete(mediaSizeCache.keys().next().value);
+  mediaSizeCache.set(key, { at: Date.now(), value });
+}
 const MEDIA_SIZE_TTL = 5 * 60 * 1000;
 
 function findJsonObjectAfter(text, marker) {
@@ -726,13 +764,13 @@ async function getMediaInfoCached(url) {
   if (hit && Date.now() - hit.at < MEDIA_SIZE_TTL) return hit.value;
   const info = await fetchMediaInfo(url);
   if (info.ok && info.data) {
-    mediaSizeCache.set("info:" + url, { at: Date.now(), value: info });
+    cacheMediaSize("info:" + url, info);
   }
   return info;
 }
 
 async function probeMediaSize(url, kind, format) {
-  if (!url) return { ok: true, size: 0, approx: false };
+  if (!isHttpUrl(url)) return { ok: true, size: 0, approx: false };
 
   const isYoutube = /^https?:\/\/([^/]+\.)?(youtube\.com|youtu\.be)\//i.test(url);
   if (isYoutube) {
@@ -742,173 +780,104 @@ async function probeMediaSize(url, kind, format) {
       const player = await fetchYoutubePlayer(url);
       const picked = player ? youtubeFormatSize(player, kind, format) : null;
       if (picked) {
-        const result = { ok: true, ...picked };
-        mediaSizeCache.set("size:" + url + ":" + (kind || "") + ":" + (format || ""), { at: Date.now(), value: result });
+        const result = { ok: true, kind: "video", ...picked };
+        cacheMediaSize("size:" + url + ":" + (kind || "") + ":" + (format || ""), result);
         return result;
       }
     } catch (_) {}
   }
 
-  // Direct file: exact Content-Length.
-  const head = await probeUrlHeaders(url);
-  if (head.ok && head.size > 0 && !/text\/html/i.test(head.contentType || "")) {
-    return { ok: true, size: head.size, approx: false };
-  }
+  // A file says how large it is.
+  const info = await inspect(url);
+  const found = { ok: true, kind: kindOf(url, info), filename: info.filename || "", size: 0, approx: false };
+  const playlist = /mpegurl|dash\+xml/.test(info.type || "");
+  if (info.ok && !info.html && !playlist) return { ...found, size: info.size };
+  if (kind === "direct") return found;
 
   // Page/stream fallback: reuse the app's yt-dlp format list.
-  const info = await getMediaInfoCached(url);
-  if (info.ok && info.data) {
-    const picked = sizeFromMediaInfo(info.data, kind, format);
-    if (picked) return { ok: true, ...picked };
-  }
-  return { ok: true, size: 0, approx: false };
+  const media = await getMediaInfoCached(url);
+  const picked = media.ok && media.data ? sizeFromMediaInfo(media.data, kind, format) : null;
+  return { ...found, ...picked, title: media.data?.title || "" };
 }
 
 async function fetchMediaInfo(url) {
   try {
-    const res = await fetch(`${MDM_API_BASE}/api/media-info`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ url }),
-      signal: AbortSignal.timeout(25000),
-    });
-    if (res.ok) {
-      const data = await res.json();
-      return { ok: true, data };
-    } else {
-      return { ok: false, error: await res.text() };
-    }
+    const res = await mdmFetch("/api/media-info", { method: "POST", body: { url }, timeout: 45000 });
+    return res.ok ? { ok: true, data: await res.json() } : { ok: false, error: await res.text() };
   } catch (err) {
-    return { ok: false, error: String(err) };
+    return { ok: false, error: apiError(err) };
   }
 }
 
-function showNotification(title, message, status = "info") {
-  const statusLabels = {
-    start: "STATUS: DOWNLOADING",
-    complete: "STATUS: COMPLETED",
-    error: "STATUS: FAILED",
-    paused: "STATUS: QUEUED",
-    info: "STATUS: INFO",
-  };
-  const contextMessage = `mDm Download Manager • ${statusLabels[status] || "STATUS: ACTIVE"}`;
-
+function showNotification(title, message) {
   chrome.notifications.create(`mdm-${Date.now()}`, {
     type: "basic",
     iconUrl: "icons/icon128.png",
     title,
-    message,
-    contextMessage,
-    priority: 2,
-    silent: false,
+    message: String(message || ""),
   });
 }
 
 // --- Message Dispatcher ----------------------------------------------------
 
-chrome.runtime.onMessage.addListener((req, sender, sendResponse) => {
-  if (req.action === "PROBE_URL_SIZE") {
-    probeUrlHeaders(req.url).then(sendResponse);
-    return true; // async
-  }
-  if (req.action === "PROBE_MEDIA_SIZE") {
-    probeMediaSize(req.url, req.kind, req.format).then(sendResponse);
-    return true; // async
-  }
-  if (req.action === "TRIGGER_DOWNLOAD_DIALOG") {
-    const { url, filename, title, size, kind, format, referrer } = req.payload || {};
-    openDownloadDialog({
-      url,
-      filename: filename || title || "",
-      size: size || 0,
-      kind,
-      format,
-      referrer: referrer || sender.tab?.url || "",
+// What scripts inside web pages may ask for.
+const PAGE_ACTIONS = {
+  PROBE_MEDIA_SIZE: (req) => probeMediaSize(req.url, req.kind, req.format),
+  DOWNLOAD: (req, sender) =>
+    startDownload({
+      ...req.payload,
+      referrer: sender.tab?.url || "",
       windowId: sender.tab?.windowId,
       tabId: sender.tab?.id,
-    });
-    sendResponse({ ok: true });
-    return false;
-  }
-  if (req.action === "INTERCEPT_LINK_CLICK") {
-    const { url, filename, title } = req.payload;
-    if (showDialogEnabled) {
-      openDownloadDialog({
-        url,
-        filename: filename || "",
-        size: 0,
-        referrer: sender.tab?.url || "",
-        windowId: sender.tab?.windowId,
-        tabId: sender.tab?.id,
-      });
-    } else {
-      sendDownloadToMdm({ url, title: filename || title, kind: "direct" }).then((res) => {
-        if (res.ok) {
-          showNotification("mDm Download Started", `Downloading: ${filename || url}`, "start");
-        } else {
-          showNotification("mDm Download Failed", res.error || "Connection error", "error");
-        }
-      });
+    }),
+  INTERCEPT_LINK_CLICK: (req, sender) => downloadLink(req.payload || {}, sender.tab),
+  SEND_TO_MDM: (req) => sendDownloadToMdm(req.payload || {}),
+  CHECK_STATUS: () => checkMdmHealth(),
+  GET_CONFIG: async () => {
+    const res = await mdmFetch("/api/config");
+    if (!res.ok) return { ok: false };
+    // The rest of the configuration is no business of a web page.
+    return { ok: true, config: { output_dir: (await res.json()).output_dir } };
+  },
+  GET_STYLE: (req) => getStyle(req.file),
+};
+
+// Only for the extension's own popup and dialog.
+const EXTENSION_ACTIONS = {
+  OPEN_APP: () => openApp(),
+  GET_TAB_MEDIA: async (req) => {
+    await mediaReady;
+    return { ok: true, items: [...(tabMedia.get(req.tabId)?.values() || [])] };
+  },
+  GET_ACTIVE_JOBS: async () => {
+    const res = await mdmFetch("/api/jobs?state=running");
+    return res.ok ? { ok: true, jobs: await res.json() } : { ok: false, error: await res.text() };
+  },
+  GET_SETTINGS: async () => {
+    const saved = await chrome.storage.sync.get(Mdm.DEFAULTS);
+    return { ok: true, settings: saved, address: await mdmBase() };
+  },
+  SAVE_SETTINGS: async (req) => {
+    if (req.settings) await chrome.storage.sync.set(req.settings);
+    if (req.address !== undefined) {
+      const base = parseBase(req.address);
+      if (base === null) return { ok: false, error: "This is not an address such as 127.0.0.1:5757." };
+      const { apiBase = "" } = await chrome.storage.local.get("apiBase");
+      // The key of one mDm is not shown to another program.
+      if (base !== apiBase) await chrome.storage.local.set({ apiBase: base, apiToken: "" });
     }
-    sendResponse({ ok: true });
-    return false;
-  }
-  if (req.action === "SEND_TO_MDM") {
-    sendDownloadToMdm(req.payload).then(sendResponse);
-    return true; // async reply
-  }
-  if (req.action === "CHECK_STATUS") {
-    checkMdmHealth().then(sendResponse);
-    return true;
-  }
-  if (req.action === "GET_CONFIG") {
-    fetch(`${MDM_API_BASE}/api/config`)
-      .then((r) => (r.ok ? r.json() : null))
-      .then((config) => sendResponse({ ok: !!config, config }))
-      .catch((err) => sendResponse({ ok: false, error: String(err) }));
-    return true;
-  }
-  if (req.action === "GET_DIALOG_CSS") {
-    getDialogCss().then(sendResponse);
-    return true;
-  }
-  if (req.action === "GET_MEDIA_INFO") {
-    fetchMediaInfo(req.url).then(sendResponse);
-    return true;
-  }
-  if (req.action === "GET_TAB_MEDIA") {
-    const tabId = req.tabId || sender.tab?.id;
-    const items = tabMedia.get(tabId);
-    sendResponse({
-      ok: true,
-      items: items ? Array.from(items.values()) : [],
-    });
-    return false;
-  }
-  if (req.action === "GET_ACTIVE_JOBS") {
-    fetch(`${MDM_API_BASE}/api/jobs`)
-      .then((r) => (r.ok ? r.json() : []))
-      .then((jobs) => sendResponse({ ok: true, jobs }))
-      .catch((err) => sendResponse({ ok: false, error: String(err) }));
-    return true;
-  }
-  if (req.action === "GET_SETTINGS") {
-    chrome.storage.sync.get(
-      {
-        interceptDownloads: true,
-        showDownloadDialog: true,
-        captureExtensions: DEFAULT_CAPTURE_EXTENSIONS,
-      },
-      (cfg) => {
-        sendResponse({ ok: true, settings: cfg, defaultExtensions: DEFAULT_CAPTURE_EXTENSIONS });
-      }
-    );
-    return true;
-  }
-  if (req.action === "SAVE_SETTINGS") {
-    chrome.storage.sync.set(req.settings, () => {
-      sendResponse({ ok: true });
-    });
-    return true;
-  }
+    if (req.apiToken) await chrome.storage.local.set({ apiToken: req.apiToken });
+    return { ok: true };
+  },
+};
+
+chrome.runtime.onMessage.addListener((req, sender, sendResponse) => {
+  if (sender.id !== chrome.runtime.id) return false;
+  const own = (sender.url || "").startsWith(chrome.runtime.getURL(""));
+  const table = own ? { ...PAGE_ACTIONS, ...EXTENSION_ACTIONS } : PAGE_ACTIONS;
+  if (!Object.hasOwn(table, req?.action)) return false;
+  Promise.resolve(table[req.action](req, sender))
+    .catch((err) => ({ ok: false, error: apiError(err) }))
+    .then(sendResponse);
+  return true; // async reply
 });

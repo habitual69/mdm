@@ -193,15 +193,11 @@ function ytId(url) {
 
 function thumbSrcs(job) {
   const out = [];
-  const host = safeHost(job.url);
   const id = ytId(job.url);
   if (id) {
     out.push(`https://i.ytimg.com/vi/${id}/mqdefault.jpg`);
     out.push(`https://i.ytimg.com/vi/${id}/hqdefault.jpg`);
     out.push(`https://i.ytimg.com/vi/${id}/default.jpg`);
-  }
-  if (host) {
-    out.push(`https://icons.duckduckgo.com/ip3/${host}.ico`);
   }
   return out;
 }
@@ -612,7 +608,7 @@ function setAction(refs, job) {
     b.appendChild(icon(html));
     b.addEventListener("click", async () => {
       try {
-        const res = await fetch(path, { method });
+        const res = await api(path, { method });
         if (res.ok) {
           if (okMsg) notice(okMsg);
         } else {
@@ -637,7 +633,7 @@ function setAction(refs, job) {
     folder.appendChild(icon(ACT_ICONS.folder));
     folder.addEventListener("click", async () => {
       try {
-        const res = await fetch(`/api/jobs/${job.id}/open-folder`, { method: "POST" });
+        const res = await api(`/api/jobs/${job.id}/open-folder`, { method: "POST" });
         if (res.ok) {
           notice("Opened in file manager");
         } else {
@@ -701,7 +697,7 @@ function renderCard(job) {
       s.classList.toggle("on", s.dataset.step === (job.state === "queued" ? "queue" : "download"));
       s.classList.toggle("past", s.dataset.step === "queue" && job.state === "running");
     }
-    const activeStage = job.kind === "video" || job.kind === "audio"
+    const activeStage = job.state === "queued" ? (job.error ? "Trying again soon" : "Waiting for a free slot") : job.kind === "video" || job.kind === "audio"
       ? (job.progress > 0 ? "Running…" : "Starting engine…")
       : "Downloading";
     r.stage.textContent = activeStage;
@@ -735,7 +731,7 @@ function renderCard(job) {
     r.note.title = "Click to show in folder";
     r.note.onclick = async () => {
       try {
-        const res = await fetch(`/api/jobs/${job.id}/open-folder`, { method: "POST" });
+        const res = await api(`/api/jobs/${job.id}/open-folder`, { method: "POST" });
         if (res.ok) notice("Opened in file manager");
       } catch (_) {}
     };
@@ -937,7 +933,7 @@ function loadTorrentInfo(path) {
   if (!torrentInfoCache.has(path)) {
     torrentInfoCache.set(
       path,
-      fetch("/api/torrent-info", {
+      api("/api/torrent-info", {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ path }),
@@ -1067,7 +1063,7 @@ function refreshPreview() {
 }
 
 function loadOutDir() {
-  fetch("/api/config").then(r => (r.ok ? r.json() : null)).then(cfg => {
+  api("/api/config").then(r => (r.ok ? r.json() : null)).then(cfg => {
     cfgCache = cfg;
     if (cfg) $("out-dir-label").textContent = cfg.output_dir || "~/Downloads/mdm";
   }).catch(() => {});
@@ -1094,7 +1090,7 @@ $("torrent-file").addEventListener("change", async (e) => {
       r.onerror = () => rej(r.error || new Error("read failed"));
       r.readAsDataURL(f);
     });
-    const res = await fetch("/api/torrent-upload", {
+    const res = await api("/api/torrent-upload", {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ name: f.name, b64 }),
@@ -1141,7 +1137,7 @@ $("out-dir-label").addEventListener("click", () => {
 $("out-dir-save").addEventListener("click", async () => {
   const input = $("out-dir-input");
   try {
-    const res = await fetch("/api/config", {
+    const res = await api("/api/config", {
       method: "PUT",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ output_dir: input.value.trim() }),
@@ -1178,12 +1174,18 @@ let curPlaylist = null;
 const plSelectedIndices = new Set();
 let plSearchQuery = "";
 
+let plRequest = 0; // answers to a closed dialog are ignored
+let plReturnFocus = null;
+
 function openPlaylistModal(url) {
+  const request = ++plRequest;
+  plReturnFocus = document.activeElement;
   curPlaylist = null;
   plSelectedIndices.clear();
   plSearchQuery = "";
   $("pl-search-input").value = "";
   $("playlist-modal").classList.remove("hidden");
+  $("pl-btn-close").focus();
   $("pl-loading").classList.remove("hidden");
   $("pl-content").classList.add("hidden");
   $("pl-btn-single").classList.add("hidden");
@@ -1201,7 +1203,7 @@ function openPlaylistModal(url) {
     $("pl-format-select").value = "video:best";
   }
 
-  fetch("/api/playlist-info", {
+  api("/api/playlist-info", {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ url }),
@@ -1211,6 +1213,7 @@ function openPlaylistModal(url) {
       return res.json();
     })
     .then((data) => {
+      if (request !== plRequest) return;
       if (!data.is_playlist || !data.entries || data.entries.length === 0) {
         // Not a playlist, close modal and submit normally as single job
         closePlaylistModal();
@@ -1237,13 +1240,17 @@ function openPlaylistModal(url) {
       renderPlaylistItems();
     })
     .catch((err) => {
+      if (request !== plRequest) return;
       notice(`Playlist inspection failed: ${err.message || err}`, true);
       closePlaylistModal();
     });
 }
 
 function closePlaylistModal() {
+  plRequest += 1;
   $("playlist-modal").classList.add("hidden");
+  plReturnFocus?.focus();
+  plReturnFocus = null;
   curPlaylist = null;
   plSelectedIndices.clear();
 }
@@ -1386,6 +1393,21 @@ $("pl-search-input").addEventListener("input", (e) => {
 
 $("pl-btn-close").addEventListener("click", closePlaylistModal);
 $("pl-btn-cancel").addEventListener("click", closePlaylistModal);
+$("playlist-modal").addEventListener("keydown", (e) => {
+  if (e.key === "Escape") {
+    e.stopPropagation();
+    closePlaylistModal();
+  } else if (e.key === "Tab") {
+    // Keep the focus inside the dialog.
+    const items = [...$("playlist-modal").querySelectorAll("button, input, select, a[href]")]
+      .filter((el) => !el.disabled && el.offsetParent !== null);
+    const at = items.indexOf(document.activeElement);
+    if (e.shiftKey ? at <= 0 : at === items.length - 1) {
+      e.preventDefault();
+      items[e.shiftKey ? items.length - 1 : 0]?.focus();
+    }
+  }
+});
 $("playlist-modal").addEventListener("click", (e) => {
   if (e.target === $("playlist-modal")) closePlaylistModal();
 });
@@ -1433,14 +1455,19 @@ $("pl-btn-download").addEventListener("click", async () => {
   btn.textContent = `Adding ${jobs.length} downloads…`;
 
   try {
-    const res = await fetch("/api/jobs/batch", {
+    const res = await api("/api/jobs/batch", {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ jobs }),
     });
     if (!res.ok) throw new Error((await res.text()) || `error ${res.status}`);
     const data = await res.json();
-    notice(`Added ${data.added || jobs.length} videos from playlist to queue!`);
+    const failed = data.errors || [];
+    if (failed.length) {
+      notice(`Added ${data.added} of ${jobs.length} videos. ${failed[0]}`, true);
+    } else {
+      notice(`Added ${data.added} videos from playlist to queue!`);
+    }
     closePlaylistModal();
     $("url").value = "";
     refreshPreview();
@@ -1473,10 +1500,10 @@ async function submitSingleJob(urlOverride) {
   const btn = $("add-btn");
   btn.disabled = true;
   try {
-    const res = await fetch("/api/jobs", {
+    const res = await api("/api/jobs", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify(format ? { url, kind: kind || undefined, format } : { url, kind: kind || undefined }),
+      body: JSON.stringify(body),
     });
     if (res.ok) {
       notice("Added to queue");
@@ -1510,7 +1537,7 @@ $("add-form").addEventListener("submit", async (e) => {
 async function loadSettings() {
   settingsLoaded = false;
   try {
-    const res = await fetch("/api/config");
+    const res = await api("/api/config");
     if (!res.ok) throw new Error(res.status);
     const cfg = await res.json();
     settingsLoaded = true;
@@ -1626,7 +1653,7 @@ $("settings-form").addEventListener("submit", async (e) => {
     autostart: $("set-autostart") ? $("set-autostart").checked : false,
   };
   try {
-    const res = await fetch("/api/config", {
+    const res = await api("/api/config", {
       method: "PUT",
       headers: { "content-type": "application/json" },
       body: JSON.stringify(body),
@@ -1864,7 +1891,7 @@ document.querySelectorAll("#widget-shape-chips .shape-chip").forEach((btn) => {
 
 async function loadBinsStatus() {
   try {
-    const res = await fetch("/api/bins/status");
+    const res = await api("/api/bins/status");
     if (!res.ok) return;
     const bins = await res.json();
     for (const b of bins) {
@@ -1888,7 +1915,7 @@ async function loadBinsStatus() {
 
 async function loadYtdlpUpdateStatus() {
   try {
-    const res = await fetch("/api/bins/ytdlp-status");
+    const res = await api("/api/bins/ytdlp-status");
     if (!res.ok) return;
     const st = await res.json();
     const verEl = $("ytdlp-version-text");
@@ -1910,7 +1937,7 @@ async function syncYtdlpChannelIfChanged() {
   if (!chEl || !cfgCache) return;
   const chosen = chEl.value || "stable";
   if (chosen !== (cfgCache.ytdlp_update_channel || "stable")) {
-    const res = await fetch("/api/config", {
+    const res = await api("/api/config", {
       method: "PUT",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ ytdlp_update_channel: chosen }),
@@ -1937,7 +1964,7 @@ async function checkYtdlpUpdate() {
 
   try {
     await syncYtdlpChannelIfChanged();
-    const res = await fetch("/api/bins/check", {
+    const res = await api("/api/bins/check", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ name: "yt-dlp" }),
@@ -1993,7 +2020,7 @@ async function triggerBinUpdate(name, btnId, statusId, verId) {
     if (name === "yt-dlp") {
       await syncYtdlpChannelIfChanged();
     }
-    const res = await fetch("/api/bins/update", {
+    const res = await api("/api/bins/update", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ name }),
@@ -2052,7 +2079,7 @@ const BROWSER_ICONS = {
 
 async function loadExtensionStatus() {
   try {
-    const res = await fetch("/api/extension/status");
+    const res = await api("/api/extension/status");
     if (!res.ok) return;
     const data = await res.json();
 
@@ -2105,7 +2132,7 @@ async function loadExtensionStatus() {
           btn.addEventListener("click", async () => {
             btn.disabled = true;
             try {
-              const resp = await fetch("/api/extension/open-browser", {
+              const resp = await api("/api/extension/open-browser", {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify({ browser: b.id }),
@@ -2177,7 +2204,7 @@ $("ext-copy-path-btn")?.addEventListener("click", async () => {
 
 $("ext-open-folder-btn")?.addEventListener("click", async () => {
   try {
-    const res = await fetch("/api/extension/open-folder", { method: "POST" });
+    const res = await api("/api/extension/open-folder", { method: "POST" });
     if (res.ok) {
       showToast({
         type: "info",
@@ -2256,8 +2283,7 @@ function setHealth(ok, text) {
 const lastKnownJobStates = new Map();
 
 function connect() {
-  const proto = location.protocol === "https:" ? "wss" : "ws";
-  ws = new WebSocket(`${proto}://${location.host}/api/events`);
+  ws = apiEvents();
   ws.onopen = () => { reconnectDelay = 1000; pollHealth(); };
   ws.onclose = () => {
     setHealth(false, "reconnecting…");
@@ -2298,7 +2324,7 @@ function connect() {
                 label: "Show in Folder",
                 onClick: async () => {
                   try {
-                    const res = await fetch(`/api/jobs/${ev.job.id}/open-folder`, { method: "POST" });
+                    const res = await api(`/api/jobs/${ev.job.id}/open-folder`, { method: "POST" });
                     if (res.ok) notice("Opened in file manager");
                   } catch (_) {}
                 }
@@ -2317,7 +2343,7 @@ function connect() {
                 label: "Resume / Retry",
                 onClick: async () => {
                   try {
-                    const res = await fetch(`/api/jobs/${ev.job.id}/resume`, { method: "POST" });
+                    const res = await api(`/api/jobs/${ev.job.id}/resume`, { method: "POST" });
                     if (res.ok) notice("Retrying download");
                   } catch (_) {}
                 }
@@ -2348,7 +2374,7 @@ function healthSoon() {
 
 async function pollHealth() {
   try {
-    const res = await fetch("/api/health");
+    const res = await api("/api/health");
     if (!res.ok) throw new Error(res.status);
     const h = await res.json();
     const parts = [];
@@ -2392,7 +2418,7 @@ const btnResumeAll = $("btn-resume-all");
 if (btnResumeAll) {
   btnResumeAll.addEventListener("click", async () => {
     try {
-      const res = await fetch("/api/jobs/resume-all", { method: "POST" });
+      const res = await api("/api/jobs/resume-all", { method: "POST" });
       if (res.ok) {
         notice("Resumed paused and failed downloads");
       } else {
@@ -2407,7 +2433,7 @@ const btnPauseAll = $("btn-pause-all");
 if (btnPauseAll) {
   btnPauseAll.addEventListener("click", async () => {
     try {
-      const res = await fetch("/api/jobs/pause-all", { method: "POST" });
+      const res = await api("/api/jobs/pause-all", { method: "POST" });
       if (res.ok) {
         notice("Paused all active downloads");
       } else {
@@ -2645,7 +2671,7 @@ setInterval(() => {
 
 async function refreshInitial() {
   try {
-    const res = await fetch("/api/jobs");
+    const res = await api("/api/jobs");
     if (res.ok) {
       for (const job of await res.json()) {
         jobs.set(job.id, job);
@@ -2656,62 +2682,19 @@ async function refreshInitial() {
   } catch (_) { /* WS snapshot will fill in */ }
 }
 
-// ---------- desktop window controls ----------
-async function triggerWindowAction(action) {
-  try {
-    await fetch(`/api/window/${action}`, { method: "POST" });
-  } catch (_) {}
-  if (window.__TAURI__?.core) {
-    const cmdMap = {
-      minimize: "window_minimize",
-      maximize: "window_toggle_maximize",
-      close: "window_close",
-      "toggle-floating": "window_toggle_floating",
-    };
-    if (cmdMap[action]) {
-      window.__TAURI__.core.invoke(cmdMap[action]).catch(() => {});
-    }
-  }
-}
-
-$("tb-min")?.addEventListener("click", () => triggerWindowAction("minimize"));
-$("tb-max")?.addEventListener("click", () => triggerWindowAction("maximize"));
-$("tb-close")?.addEventListener("click", () => triggerWindowAction("close"));
-$("tb-widget-btn")?.addEventListener("click", () => triggerWindowAction("toggle-floating"));
-
-document.addEventListener("click", (e) => {
-  const link = e.target.closest('a[href^="http"]');
-  if (link && (link.target === "_blank" || link.classList.contains("about-link-row"))) {
-    if (window.__TAURI__?.shell?.open) {
-      e.preventDefault();
-      window.__TAURI__.shell.open(link.href);
-    } else if (window.__TAURI__?.opener?.openUrl) {
-      e.preventDefault();
-      window.__TAURI__.opener.openUrl(link.href);
-    }
-  }
+// ---------- speed widget of the desktop app ----------
+$("tb-widget-btn")?.addEventListener("click", () => {
+  api("/api/window/toggle-floating", { method: "POST" }).catch(() => {});
 });
 
-$("titlebar")?.addEventListener("dblclick", (e) => {
-  if (!e.target.closest(".tb-btn") && !e.target.closest(".tb-transfer-btn")) {
-    triggerWindowAction("maximize");
-  }
-});
-
-fetch("/api/window/state")
+api("/api/window/state")
   .then(r => r.ok ? r.json() : null)
-  .then(st => {
-    if (st && st.is_desktop === false && !window.__TAURI__) {
-      $("titlebar-controls")?.classList.add("hidden");
-    } else {
-      $("titlebar-controls")?.classList.remove("hidden");
-    }
-  })
+  .then(st => $("tb-widget-btn")?.classList.toggle("hidden", !st?.is_desktop))
   .catch(() => {});
 
 async function loadConfigInitial() {
   try {
-    const res = await fetch("/api/config");
+    const res = await api("/api/config");
     if (res.ok) {
       const cfg = await res.json();
       cfgCache = cfg;

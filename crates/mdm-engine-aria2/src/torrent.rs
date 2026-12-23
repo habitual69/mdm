@@ -65,11 +65,10 @@ fn parse<'a>(buf: &'a [u8], pos: &mut usize, depth: u8) -> Option<Value<'a>> {
             let colon = buf[*pos..].iter().position(|&b| b == b':')? + *pos;
             let len = std::str::from_utf8(&buf[*pos..colon]).ok()?.parse::<usize>().ok()?;
             let from = colon + 1;
-            if buf.len() < from + len {
-                return None;
-            }
-            let slice = &buf[from..from + len];
-            *pos = from + len;
+            // `len` is attacker-controlled: no unchecked arithmetic.
+            let to = from.checked_add(len)?;
+            let slice = buf.get(from..to)?;
+            *pos = to;
             Value::Bytes(slice)
         }
         b'l' => {
@@ -105,8 +104,12 @@ fn parse<'a>(buf: &'a [u8], pos: &mut usize, depth: u8) -> Option<Value<'a>> {
 pub fn torrent_info(path: &Path) -> Result<TorrentInfo> {
     let bytes =
         std::fs::read(path).map_err(|e| Error::Config(format!("read torrent: {e}")))?;
+    torrent_info_from_bytes(&bytes)
+}
+
+pub fn torrent_info_from_bytes(bytes: &[u8]) -> Result<TorrentInfo> {
     let mut pos = 0usize;
-    let top = parse(&bytes, &mut pos, 0)
+    let top = parse(bytes, &mut pos, 0)
         .ok_or_else(|| Error::Config("invalid bencode".into()))?;
     let info = top
         .get(b"info")
@@ -154,7 +157,7 @@ pub fn torrent_info(path: &Path) -> Result<TorrentInfo> {
     let total = info
         .get(b"length")
         .and_then(Value::as_int)
-        .unwrap_or_else(|| files.iter().map(|f| f.size).sum());
+        .unwrap_or_else(|| files.iter().fold(0u64, |sum, f| sum.saturating_add(f.size)));
     Ok(TorrentInfo { name, total, files })
 }
 
@@ -171,5 +174,22 @@ mod tests {
         let v = parse(body, &mut pos, 0).unwrap();
         let name = v.get(b"info").unwrap().get(b"name").unwrap().as_str().unwrap();
         assert_eq!(name, "me.iso");
+    }
+
+    #[test]
+    fn hostile_torrents_are_errors_not_panics() {
+        for bad in [
+            &b"18446744073709551615:x"[..],
+            b"99999999999999999999999:x",
+            b"d4:info",
+            b"d4:infod6:lengthi99999999999999999999eee",
+            b"lllll",
+            b"",
+        ] {
+            assert!(torrent_info_from_bytes(bad).is_err());
+        }
+        let huge = b"d4:infod5:filesld6:lengthi18446744073709551615eed6:lengthi5eee4:name1:x6:pieces1:aee";
+        assert_eq!(torrent_info_from_bytes(huge).unwrap().total, u64::MAX);
+        assert!(torrent_info_from_bytes(&b"l".repeat(5000)).is_err(), "nesting is bounded");
     }
 }

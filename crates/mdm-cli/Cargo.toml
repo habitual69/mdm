@@ -12,10 +12,10 @@ mdm-core = { workspace = true }
 mdm-server = { path = "../mdm-server" }
 mdm-bins = { workspace = true }
 tokio.workspace = true
+tokio-util.workspace = true
 clap.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 anyhow.workspace = true
-tracing.workspace = true
 tracing-subscriber.workspace = true

@@ -24,6 +24,9 @@ impl Db {
         }
         let conn = Connection::open(path)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
+        // Safe with WAL (no corruption on power loss) and avoids an fsync for
+        // every progress update.
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.execute_batch(SCHEMA)?;
         // Tiny migration: add select_files when upgrading an older queue db.
@@ -56,12 +59,12 @@ impl Db {
     }
 
     fn with<T>(&self, f: impl FnOnce(&Connection) -> rusqlite::Result<T>) -> Result<T> {
-        let conn = self.conn.lock().expect("db lock poisoned");
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         f(&conn).map_err(Error::from)
     }
 
     fn with_tx<T>(&self, f: impl FnOnce(&rusqlite::Transaction) -> rusqlite::Result<T>) -> Result<T> {
-        let mut conn = self.conn.lock().expect("db lock poisoned");
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(Error::from)?;
@@ -156,6 +159,16 @@ impl Db {
     }
 
     pub fn list_jobs(&self, states: Option<&[JobState]>) -> Result<Vec<Job>> {
+        self.list_jobs_page(states, None, 0)
+    }
+
+    /// Newest first; `limit: None` returns everything after `offset`.
+    pub fn list_jobs_page(
+        &self,
+        states: Option<&[JobState]>,
+        limit: Option<u32>,
+        offset: u32,
+    ) -> Result<Vec<Job>> {
         self.with(|c| {
             let (where_sql, values): (String, Vec<Sql>) = match states {
                 None => (String::new(), Vec::new()),
@@ -169,8 +182,9 @@ impl Db {
                 }
             };
             let sql = format!(
-                "SELECT {COLUMNS} FROM jobs{} ORDER BY created_at DESC, rowid DESC",
-                where_sql
+                "SELECT {COLUMNS} FROM jobs{where_sql} ORDER BY created_at DESC, rowid DESC \
+                 LIMIT {} OFFSET {offset}",
+                limit.map_or(-1, i64::from)
             );
             let mut stmt = c.prepare(&sql)?;
             let rows = stmt
@@ -326,9 +340,6 @@ impl Db {
         })
     }
 
-    pub fn ids_with_state(&self, state: JobState) -> Result<Vec<String>> {
-        self.list_jobs(Some(&[state])).map(|v| v.into_iter().map(|j| j.id).collect())
-    }
 }
 
 trait ParseEngineK {
@@ -431,6 +442,21 @@ mod tests {
         assert_eq!(claimed_b.id, b.id);
         assert_eq!(claimed_b.state, JobState::Running);
         assert!(db.claim_next_queued().unwrap().is_none());
+    }
+
+    #[test]
+    fn pages_are_newest_first_and_filterable() {
+        let db = tmp_db("pages");
+        for i in 0..5 {
+            let job = Job::new(format!("u{i}"), JobKind::Direct, "/tmp".into(), "best".into());
+            db.insert_job(&job).unwrap();
+        }
+        let page: Vec<_> =
+            db.list_jobs_page(None, Some(2), 1).unwrap().into_iter().map(|j| j.url).collect();
+        assert_eq!(page, ["u3", "u2"]);
+        db.claim_next_queued().unwrap();
+        assert_eq!(db.list_jobs_page(Some(&[JobState::Running]), None, 0).unwrap().len(), 1);
+        assert_eq!(db.list_jobs(None).unwrap().len(), 5);
     }
 
     #[test]

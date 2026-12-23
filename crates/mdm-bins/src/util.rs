@@ -41,18 +41,21 @@ pub fn sha256_bytes(b: &[u8]) -> String {
     d.iter().map(|x| format!("{x:02x}")).collect()
 }
 
-#[allow(dead_code)]
-pub fn sha256_file(p: &Path) -> Result<String, Error> {
-    let data = std::fs::read(p)?;
-    Ok(sha256_bytes(&data))
+/// Hand the bytes back only if they are what was expected.
+pub fn verify(bytes: Vec<u8>, sha256: &str, url: &str) -> Result<Vec<u8>, Error> {
+    let actual = sha256_bytes(&bytes);
+    if actual.eq_ignore_ascii_case(sha256) {
+        return Ok(bytes);
+    }
+    Err(Error::Engine(format!("sha256 mismatch for {url}: expected {sha256}, got {actual}")))
 }
 
 /// Pull the hash for `name` from a `sha256sum`-style list ("<hash>  <file>").
 pub fn sha_line(sums: &str, name: &str) -> Option<String> {
     for line in sums.lines() {
         let mut it = line.split_whitespace();
-        let hash = it.next()?;
-        let file = it.next()?.trim_matches('*');
+        let (Some(hash), Some(file)) = (it.next(), it.next()) else { continue };
+        let file = file.trim_start_matches('*');
         if file == name && hash.len() == 64 && hash.chars().all(|c| c.is_ascii_hexdigit()) {
             return Some(hash.to_string());
         }
@@ -64,9 +67,9 @@ pub async fn run_version(bin: &Path) -> String {
     let mut cmd = tokio::process::Command::new(bin);
     #[cfg(windows)]
     cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    let out = cmd.arg("--version").output().await;
-    match out {
-        Ok(out) => {
+    cmd.arg("--version").stdin(std::process::Stdio::null()).kill_on_drop(true);
+    match tokio::time::timeout(std::time::Duration::from_secs(30), cmd.output()).await {
+        Ok(Ok(out)) => {
             let stdout_line = String::from_utf8_lossy(&out.stdout)
                 .lines()
                 .next()
@@ -83,8 +86,19 @@ pub async fn run_version(bin: &Path) -> String {
                 .trim()
                 .to_string()
         }
-        Err(_) => String::new(),
+        _ => String::new(),
     }
+}
+
+/// Is the version named in a `--version` line `wanted` or newer?
+pub fn at_least(version_line: &str, wanted: &str) -> bool {
+    let parse = |s: &str| -> Vec<u32> {
+        s.split(|c: char| !c.is_ascii_digit() && c != '.')
+            .find(|t| t.contains('.') && t.starts_with(|c: char| c.is_ascii_digit()))
+            .map(|t| t.split('.').filter_map(|n| n.parse().ok()).collect())
+            .unwrap_or_default()
+    };
+    parse(version_line) >= parse(wanted)
 }
 
 #[cfg(unix)]
@@ -204,36 +218,20 @@ pub fn parse_release_tag_from_url(url: &str) -> Option<String> {
     }
 }
 
-/// Extract a .tar / .tar.gz / .tar.bz2 / .tar.xz archive.
-pub fn extract_tar(archive: &Path, dest: &Path) -> Result<(), Error> {
-    let file = std::fs::File::open(archive)?;
-    let ext = archive
-        .to_str()
-        .map(|p| p.to_ascii_lowercase())
-        .unwrap_or_default();
-    let reader: Box<dyn std::io::Read> = if ext.ends_with(".tar.xz") || ext.ends_with(".txz") {
-        Box::new(xz2::read::XzDecoder::new(std::io::BufReader::new(file)))
-    } else if ext.ends_with(".tar.bz2") || ext.ends_with(".tbz2") {
-        Box::new(bzip2_rs::DecoderReader::new(std::io::BufReader::new(file)))
-    } else if ext.ends_with(".tar.gz") || ext.ends_with(".tgz") {
-        Box::new(flate2::read::GzDecoder::new(std::io::BufReader::new(file)))
-    } else {
-        Box::new(std::io::BufReader::new(file))
-    };
-
-    let mut tar = tar::Archive::new(reader);
-    tar.unpack(dest)
-        .map_err(|e| Error::Engine(format!("tar extract: {e}")))?;
-    Ok(())
-}
-
-pub fn extract_zip(archive: &Path, dest: &Path) -> Result<(), Error> {
-    let file = std::fs::File::open(archive)?;
-    let mut zip = zip::ZipArchive::new(std::io::BufReader::new(file))
-        .map_err(|e| Error::Engine(format!("zip open: {e}")))?;
-    zip.extract(dest)
-        .map_err(|e| Error::Engine(format!("zip extract: {e}")))?;
-    Ok(())
+/// Unpack a .zip, or a .gz holding the single binary `provides[0]`.
+pub fn unpack(bytes: &[u8], dest: &Path, provides: &[&str]) -> Result<(), Error> {
+    if bytes.starts_with(b"PK") {
+        return zip::ZipArchive::new(std::io::Cursor::new(bytes))
+            .and_then(|mut zip| zip.extract(dest))
+            .map_err(|e| Error::Engine(format!("zip extract: {e}")));
+    }
+    if bytes.starts_with(&[0x1f, 0x8b]) && provides.len() == 1 {
+        let name = format!("{}{}", provides[0], std::env::consts::EXE_SUFFIX);
+        let mut out = std::fs::File::create(dest.join(name))?;
+        std::io::copy(&mut flate2::read::GzDecoder::new(bytes), &mut out)?;
+        return Ok(());
+    }
+    Err(Error::Engine("unknown archive format".into()))
 }
 
 /// Walk a freshly extracted dir looking for a binary by file name.

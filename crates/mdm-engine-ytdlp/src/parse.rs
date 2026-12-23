@@ -208,14 +208,6 @@ pub fn classify(line: &str) -> Line {
     Line::Ignore
 }
 
-#[allow(dead_code)]
-pub fn is_final_path(line: &str) -> Option<PathBuf> {
-    match classify(line) {
-        Line::FinalPath(p) => Some(p),
-        _ => None,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

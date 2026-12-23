@@ -3,136 +3,104 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>mDm Helper</title>
+  <title>mDm</title>
   <link rel="stylesheet" href="popup.css">
 </head>
 <body>
-  <div class="popup-wrap">
-    <!-- Header -->
-    <header class="header">
-      <div class="brand">
-        <svg class="mascot-ico" viewBox="0 0 120 120">
-          <defs>
-            <radialGradient id="g-pop-mascot" cx="0.5" cy="0.5" r="0.75">
-              <stop offset="0" stop-color="#f2a95c"/>
-              <stop offset="1" stop-color="#c96a2e"/>
-            </radialGradient>
-          </defs>
-          <circle cx="60" cy="62" r="44" fill="url(#g-pop-mascot)"/>
-          <circle cx="46" cy="44" r="6.5" fill="#141820"/>
-          <circle cx="74" cy="44" r="6.5" fill="#141820"/>
-          <circle cx="48" cy="42" r="2" fill="#fff"/>
-          <circle cx="76" cy="42" r="2" fill="#fff"/>
-          <path d="M47 57 Q60 66 73 57" stroke="#141820" stroke-width="4.5" stroke-linecap="round" fill="none"/>
-          <rect x="54.5" y="70" width="11" height="16" rx="5.5" fill="#141820"/>
-          <path d="M42 80 h36 L60 97 Z" fill="#141820"/>
-        </svg>
-        <div class="brand-names">
-          <b>mDm</b>
-          <small>Download Manager</small>
-        </div>
-      </div>
-      <div class="status-pill" id="status-pill">
-        <span class="status-dot" id="status-dot"></span>
-        <span id="status-text">Checking…</span>
-      </div>
-    </header>
+  <div class="views" id="views">
+    <section class="view" id="main">
+      <header>
+        <span id="mascot"></span>
+        <h1>mDm</h1>
+        <span class="status" id="status" role="status"><span class="dot"></span><span id="status-text">Connecting…</span></span>
+        <button type="button" class="icon-button" id="open-settings" title="Settings" aria-label="Settings">
+          <svg class="mdm-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h9m4 0h3M4 17h3m4 0h9M4 12h2m4 0h10M17 7a2 2 0 1 1-4 0 2 2 0 0 1 4 0zM10 12a2 2 0 1 1-4 0 2 2 0 0 1 4 0zM11 17a2 2 0 1 1-4 0 2 2 0 0 1 4 0z"/></svg>
+        </button>
+      </header>
 
-    <!-- Quick Download Box -->
-    <section class="section">
-      <div class="sec-title">Quick Download</div>
-      <form id="quick-form" class="quick-form">
+      <div class="fold" id="offline">
+        <div class="fold-inner">
+          <div class="notice">
+            <b>The mDm app is not running</b>
+            <span>Start it on this computer. This window connects by itself.</span>
+          </div>
+        </div>
+      </div>
+
+      <form id="quick-form">
         <div class="input-wrap">
-          <input type="text" id="quick-url" placeholder="Paste link, video URL, or torrent…" spellcheck="false" required>
-          <button type="button" id="btn-paste" class="btn-paste" title="Paste from clipboard">Paste</button>
+          <input class="field" type="text" id="quick-url" aria-label="Link to download" placeholder="Link, magnet or video page" spellcheck="false" autocomplete="off">
+          <button type="button" class="button small" id="paste">Paste</button>
         </div>
-        <div class="options-row">
-          <select id="quick-format" class="quick-select">
-            <option value="auto">Best Quality (Auto)</option>
-            <option value="1080p">1080p Full HD</option>
-            <option value="720p">720p HD</option>
-            <option value="audio">Audio Only (MP3)</option>
-          </select>
-          <button type="submit" id="btn-download" class="btn-download">Download</button>
+        <div class="line">
+          <select class="field" id="quick-quality" aria-label="Quality"></select>
+          <button type="submit" class="button primary" id="add">Download</button>
         </div>
+        <p id="message" role="status"></p>
+      </form>
+
+      <h2>On this page <span class="count" id="media-count"></span></h2>
+      <div id="media"></div>
+
+      <div class="fold" id="activity">
+        <div class="fold-inner">
+          <h2>Downloading <span class="count" id="speed"></span></h2>
+          <div id="jobs"></div>
+        </div>
+      </div>
+
+      <button type="button" class="button wide" id="open-app">Open mDm</button>
+    </section>
+
+    <section class="view" id="settings" inert>
+      <header>
+        <button type="button" class="icon-button" id="close-settings" title="Back" aria-label="Back">
+          <svg class="mdm-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M14.5 5.5 8 12l6.5 6.5"/></svg>
+        </button>
+        <h1>Settings</h1>
+        <span class="count" id="version"></span>
+      </header>
+
+      <label class="switch-row">
+        <span><b>Take over downloads</b><small>Files you download in the browser go to mDm. Hold Alt while clicking to skip it.</small></span>
+        <span class="switch"><input type="checkbox" role="switch" data-setting="interceptDownloads"><span class="knob"></span></span>
+      </label>
+      <label class="switch-row">
+        <span><b>Ask before every download</b><small>Shows name, type, quality and folder first.</small></span>
+        <span class="switch"><input type="checkbox" role="switch" data-setting="showDownloadDialog"><span class="knob"></span></span>
+      </label>
+      <label class="switch-row">
+        <span><b>Button on videos</b><small>A small download button beside each video.</small></span>
+        <span class="switch"><input type="checkbox" role="switch" data-setting="videoButton"><span class="knob"></span></span>
+      </label>
+      <label class="switch-row" id="site-row" hidden>
+        <span><b>Also on <span id="site"></span></b></span>
+        <span class="switch"><input type="checkbox" role="switch" id="site-on"><span class="knob"></span></span>
+      </label>
+
+      <form id="settings-form">
+        <div class="label-line">
+          <label for="extensions">File types to take over</label>
+          <button type="button" class="link-button" id="reset">Standard list</button>
+        </div>
+        <textarea class="field" id="extensions" rows="4" spellcheck="false"></textarea>
+
+        <details>
+          <summary>Connection</summary>
+          <label for="address">Address of mDm</label>
+          <input class="field" type="text" id="address" spellcheck="false" autocomplete="off" placeholder="127.0.0.1:5757">
+          <label for="token">Access token</label>
+          <input class="field" type="password" id="token" autocomplete="off" placeholder="Unchanged">
+          <small>Only needed when mDm is open to your network. It is in the file api.token in mDm's data folder.</small>
+        </details>
+
+        <button type="submit" class="button primary wide" id="save" disabled>Save</button>
+        <p id="settings-message" role="status"></p>
       </form>
     </section>
-
-    <!-- Live Activity / Daemon Card -->
-    <section class="activity-card" id="activity-card" style="display:none;">
-      <div class="act-header">
-        <span class="act-label">Live Activity</span>
-        <button type="button" class="btn-open-app" id="btn-open-app" title="Bring mDm to front">Open App ↗</button>
-      </div>
-      <div class="act-stats">
-        <div class="act-stat">
-          <small>Active</small>
-          <b id="act-active">0</b>
-        </div>
-        <div class="act-stat">
-          <small>Download</small>
-          <b class="col-down" id="act-down">0 B/s</b>
-        </div>
-        <div class="act-stat">
-          <small>Upload</small>
-          <b class="col-up" id="act-up">0 B/s</b>
-        </div>
-      </div>
-    </section>
-
-    <!-- Captured Media On This Tab -->
-    <section class="section">
-      <div class="sec-header">
-        <div class="sec-title">Media on this Page</div>
-        <span class="media-count" id="media-count">0 found</span>
-      </div>
-      <div class="media-list" id="media-list">
-        <div class="empty-media" id="empty-media">No stream captured yet. Play a video on this page to detect.</div>
-      </div>
-    </section>
-
-    <!-- IDM File Types & Capture Settings -->
-    <section class="section">
-      <div class="sec-header">
-        <div class="sec-title">Capture &amp; File Types</div>
-        <button type="button" class="btn-toggle-cfg" id="btn-toggle-cfg" title="Configure captured file extensions">
-          <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:-1px;margin-right:3px;">
-            <circle cx="12" cy="12" r="3"/>
-            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/>
-          </svg>Settings
-        </button>
-      </div>
-
-      <div class="cfg-panel" id="cfg-panel" style="display:none;">
-        <label class="cfg-toggle-row">
-          <input type="checkbox" id="cfg-intercept" checked>
-          <span>Automatically capture browser downloads</span>
-        </label>
-        <label class="cfg-toggle-row">
-          <input type="checkbox" id="cfg-dialog" checked>
-          <span>Show IDM download confirmation dialog</span>
-        </label>
-
-        <div class="cfg-field">
-          <div class="cfg-field-head">
-            <span class="cfg-field-label">File types to catch:</span>
-            <button type="button" class="btn-reset-ext" id="btn-reset-ext">Reset</button>
-          </div>
-          <textarea id="cfg-extensions" class="cfg-textarea" rows="3" spellcheck="false" placeholder="EXE ZIP RAR 7Z MP4 MP3 PDF..."></textarea>
-          <small class="cfg-note">Space-separated extensions automatically intercepted from browser.</small>
-        </div>
-
-        <button type="button" class="btn-save-cfg" id="btn-save-cfg">Save Extension Settings</button>
-      </div>
-    </section>
-
-    <!-- Footer -->
-    <footer class="footer">
-      <span>Daemon: <code>127.0.0.1:5757</code></span>
-      <span id="version-tag">v0.1.0-alpha.4</span>
-    </footer>
   </div>
 
+  <script src="shared.js"></script>
   <script src="popup.js"></script>
 </body>
 </html>

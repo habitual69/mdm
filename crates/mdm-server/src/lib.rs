@@ -1,22 +1,37 @@
-//! HTTP API around the queue. Binds 127.0.0.1 in Phase 1.
+//! HTTP API around the queue. See [auth] for who may use it.
 
+use std::collections::HashSet;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Path, State};
-use axum::http::{header, HeaderValue, StatusCode};
+use axum::extract::{DefaultBodyLimit, Path, Query, State};
+use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use tower_http::cors::{Any, CorsLayer};
 use base64::Engine as _;
 use mdm_core::{Config, Event, Job, JobState, NewJobReq, Queue};
 use mdm_engine_aria2::Aria2Engine;
 use mdm_engine_ytdlp::Ytdlp;
 use serde_json::json;
+use tokio::sync::broadcast::error::RecvError;
+use tokio_util::sync::CancellationToken;
 
+pub mod auth;
+mod media;
 mod notify;
-use notify::send_system_notification;
+#[cfg(test)]
+mod tests;
+
+pub use notify::send_system_notification;
+
+/// Largest accepted .torrent file.
+const MAX_TORRENT: usize = 8 * 1024 * 1024;
+
+type ApiError = (StatusCode, String);
+type ApiResult<T> = Result<T, ApiError>;
+type WindowTx = tokio::sync::broadcast::Sender<WindowAction>;
 
 pub fn build_queue(cfg: Config) -> mdm_core::Result<Arc<Queue>> {
     let ytdlp = Ytdlp::from_config(&cfg)?;
@@ -55,40 +70,47 @@ pub struct YtdlpUpdateState {
 
 #[derive(Clone)]
 pub struct AppState {
-    pub queue: Arc<Queue>,
-    pub window_tx: Option<tokio::sync::broadcast::Sender<WindowAction>>,
-    pub ytdlp_update: Arc<tokio::sync::RwLock<YtdlpUpdateState>>,
-}
-
-pub fn router(q: Arc<Queue>) -> Router {
-    router_with_window(q, None)
-}
-
-pub fn router_with_window(
-    q: Arc<Queue>,
-    window_tx: Option<tokio::sync::broadcast::Sender<WindowAction>>,
-) -> Router {
-    let ytdlp_update = Arc::new(tokio::sync::RwLock::new(YtdlpUpdateState::default()));
-    router_with_state(q, window_tx, ytdlp_update)
-}
-
-fn router_with_state(
-    q: Arc<Queue>,
-    window_tx: Option<tokio::sync::broadcast::Sender<WindowAction>>,
+    queue: Arc<Queue>,
+    window_tx: Option<WindowTx>,
     ytdlp_update: Arc<tokio::sync::RwLock<YtdlpUpdateState>>,
-) -> Router {
-    let cors = CorsLayer::new()
-        .allow_origin(Any)
-        .allow_methods(Any)
-        .allow_headers(Any);
+    access: Arc<auth::Access>,
+    /// Held while the config is read, changed and written back.
+    config_lock: Arc<tokio::sync::Mutex<()>>,
+    shutdown: CancellationToken,
+}
 
+impl AppState {
+    pub fn new(
+        queue: Arc<Queue>,
+        window_tx: Option<WindowTx>,
+        access: Arc<auth::Access>,
+        shutdown: CancellationToken,
+    ) -> AppState {
+        AppState {
+            queue,
+            window_tx,
+            ytdlp_update: Arc::default(),
+            access,
+            config_lock: Arc::default(),
+            shutdown,
+        }
+    }
+}
+
+pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/", get(ui_index))
         .route("/static/{*path}", get(ui_static))
         .route("/api/health", get(health))
+        .route("/api/pair", get(pair))
+        .route("/api/shutdown", post(shutdown_server))
         .route("/api/config", get(get_config).put(put_config))
         .route("/api/torrent-info", post(torrent_info))
-        .route("/api/torrent-upload", post(upload_torrent))
+        .route(
+            "/api/torrent-upload",
+            // Base64 inflates by a third.
+            post(upload_torrent).layer(DefaultBodyLimit::max(MAX_TORRENT / 3 * 4 + 4096)),
+        )
         .route("/api/jobs", post(add_job).get(list_jobs))
         .route("/api/jobs/pause-all", post(pause_all_jobs))
         .route("/api/jobs/resume-all", post(resume_all_jobs))
@@ -104,8 +126,8 @@ fn router_with_state(
         .route("/api/window/toggle-floating", post(window_toggle_floating))
         .route("/api/window/resize-floating", post(window_resize_floating))
         .route("/api/window/state", get(window_state))
-        .route("/api/media-info", post(media_info))
-        .route("/api/playlist-info", post(playlist_info))
+        .route("/api/media-info", post(media::media_info))
+        .route("/api/playlist-info", post(media::playlist_info))
         .route("/api/jobs/batch", post(batch_add_jobs))
         .route("/api/bins/status", get(get_bins_status))
         .route("/api/bins/ytdlp-status", get(get_ytdlp_update_status))
@@ -114,8 +136,8 @@ fn router_with_state(
         .route("/api/extension/status", get(get_extension_status))
         .route("/api/extension/open-browser", post(open_browser_extension))
         .route("/api/extension/open-folder", post(open_extension_folder))
-        .layer(cors)
-        .with_state(AppState { queue: q, window_tx, ytdlp_update })
+        .layer(axum::middleware::from_fn_with_state(state.access.clone(), auth::guard))
+        .with_state(state)
 }
 
 // --- embedded web UI -------------------------------------------------------
@@ -124,11 +146,18 @@ fn router_with_state(
 #[folder = "ui"]
 struct UiAssets;
 
-async fn ui_index() -> Response {
-    ui_static(Path("index.html".to_string())).await
+async fn ui_index(State(st): State<AppState>) -> Response {
+    ui_static(State(st), Path("index.html".to_string())).await
 }
 
-async fn ui_static(Path(path): Path<String>) -> Response {
+/// Scripts only from ourselves, and no page may put us in a frame.
+/// `ws:` is for the event stream.
+const CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; \
+    img-src 'self' data: https: http:; \
+    connect-src 'self' ws:; \
+    object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+
+async fn ui_static(State(st): State<AppState>, Path(path): Path<String>) -> Response {
     let name = path.trim_start_matches('/');
     if name.contains("..") || name.is_empty() {
         return StatusCode::NOT_FOUND.into_response();
@@ -147,10 +176,20 @@ async fn ui_static(Path(path): Path<String>) -> Response {
         Some("woff2") => "font/woff2",
         _ => "application/octet-stream",
     };
-    let bytes = file.data.into_owned();
+    let is_html = mime.starts_with("text/html");
+    let mut bytes = file.data.into_owned();
+    if is_html && let Some(token) = st.access.public_token() {
+        // Readable by this page only: other origins cannot read the response.
+        let meta = format!("<meta name=\"mdm-token\" content=\"{token}\">");
+        bytes = String::from_utf8_lossy(&bytes).replace("<!--mdm-token-->", &meta).into_bytes();
+    }
     let mut resp = Response::new(axum::body::Body::from(bytes));
     resp.headers_mut()
         .insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
+    if is_html {
+        resp.headers_mut()
+            .insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(CSP));
+    }
     resp.headers_mut().insert(
         header::CACHE_CONTROL,
         HeaderValue::from_static("no-store, no-cache, must-revalidate"),
@@ -158,55 +197,155 @@ async fn ui_static(Path(path): Path<String>) -> Response {
     resp
 }
 
-fn spawn_notification_watcher(q: Arc<Queue>) {
-    tokio::spawn(async move {
-        let mut rx = q.subscribe_events();
-        let mut notified_done = std::collections::HashSet::new();
-        let mut notified_failed = std::collections::HashSet::new();
+/// Listen on `addr`; the caller decides what to do when it is taken.
+pub async fn bind(addr: &str) -> std::io::Result<tokio::net::TcpListener> {
+    tokio::net::TcpListener::bind(addr).await
+}
 
-        while let Ok(event) = rx.recv().await {
-            let cfg = q.config();
-            if !cfg.notifications_enabled {
-                continue;
+/// Is mDm answering at `addr` (and not some other program)?
+pub async fn is_mdm(http: &reqwest::Client, addr: &str) -> bool {
+    let Ok(resp) = http.get(format!("http://{addr}/api/health")).send().await else { return false };
+    resp.json::<serde_json::Value>().await.is_ok_and(|v| v["app"] == "mdm")
+}
+
+/// An HTTP client for the API on this computer. Never goes through a proxy,
+/// which would see the token.
+pub fn local_client(timeout: Duration) -> reqwest::Client {
+    reqwest::Client::builder().no_proxy().timeout(timeout).build().unwrap_or_default()
+}
+
+/// Serve until `shutdown` is cancelled, then stop all downloads cleanly.
+pub async fn serve(
+    q: Arc<Queue>,
+    listener: tokio::net::TcpListener,
+    window_tx: Option<WindowTx>,
+    shutdown: CancellationToken,
+) -> std::io::Result<()> {
+    let addr = listener.local_addr()?;
+    let token = mdm_core::load_or_create_token(&mdm_core::token_path())
+        .map_err(|e| std::io::Error::other(format!("access token: {e}")))?;
+    let access = auth::Access::new(token, addr.ip());
+    if access.public_token().is_none() {
+        tracing::warn!(
+            "listening on {addr}, reachable from other computers; the web UI asks for the token in {}",
+            mdm_core::token_path().display()
+        );
+    }
+    let state = AppState::new(q.clone(), window_tx, access, shutdown.clone());
+
+    let watcher = tokio::spawn(watch_notifications(q.clone()));
+    let setup = tokio::spawn(setup_binaries(q.clone(), state.ytdlp_update.clone()));
+
+    tracing::info!("mdm server listening on http://{addr}");
+    let server = axum::serve(listener, router(state))
+        .with_graceful_shutdown(shutdown.clone().cancelled_owned());
+    let result = tokio::select! {
+        r = server => r,
+        // Don't let a slow request hold up quitting.
+        _ = async {
+            shutdown.cancelled().await;
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        } => Ok(()),
+    };
+    setup.abort();
+    q.shutdown().await;
+    watcher.abort();
+    result
+}
+
+/// Headless daemon only: lets the desktop app take over its port.
+async fn shutdown_server(State(st): State<AppState>) -> StatusCode {
+    if st.window_tx.is_some() {
+        return StatusCode::NOT_IMPLEMENTED;
+    }
+    st.shutdown.cancel();
+    StatusCode::ACCEPTED
+}
+
+/// Hands the token to the browser extension. Web pages cannot read the
+/// answer (no CORS headers) and are turned away by their Origin anyway.
+async fn pair(State(st): State<AppState>) -> Response {
+    match st.access.public_token() {
+        Some(token) => {
+            ([(header::CACHE_CONTROL, "no-store")], Json(json!({ "token": token }))).into_response()
+        }
+        None => (
+            StatusCode::FORBIDDEN,
+            "mDm is reachable from the network; enter its access token by hand",
+        )
+            .into_response(),
+    }
+}
+
+/// Run blocking work (disk, database) without stalling the async threads.
+async fn blocking<T: Send + 'static>(
+    f: impl FnOnce() -> ApiResult<T> + Send + 'static,
+) -> ApiResult<T> {
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("internal error: {e}")))?
+}
+
+fn internal(e: impl std::fmt::Display) -> ApiError {
+    (StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+}
+
+// --- notifications -----------------------------------------------------------
+
+/// Decides which events deserve a notification; one per finished run.
+#[derive(Default)]
+struct Notifier {
+    announced: HashSet<String>,
+}
+
+impl Notifier {
+    fn on(&mut self, event: Event) -> Option<(&'static str, String)> {
+        let job = match event {
+            Event::JobUpdated { job } => job,
+            Event::JobRemoved { id } => {
+                self.announced.remove(&id);
+                return None;
             }
-            if let Event::JobUpdated { job } = event {
-                match job.state {
-                    JobState::Done => {
-                        if notified_done.insert(job.id.clone()) {
-                            let title = job.title.as_deref().unwrap_or("Download Complete");
-                            let out = job
-                                .output_path
-                                .as_ref()
-                                .or(Some(&job.output_dir))
-                                .map(|p| p.display().to_string())
-                                .unwrap_or_default();
-                            send_system_notification(
-                                "Download Complete — mDm",
-                                &format!("{title}\nSaved to: {out}"),
-                                None,
-                            );
-                        }
-                    }
-                    JobState::Failed => {
-                        if notified_failed.insert(job.id.clone()) {
-                            let title = job.title.as_deref().unwrap_or("Download Failed");
-                            let err = job.error.as_deref().unwrap_or("Encountered an error");
-                            send_system_notification(
-                                "Download Failed — mDm",
-                                &format!("{title}\n{err}"),
-                                None,
-                            );
-                        }
-                    }
-                    JobState::Queued | JobState::Running => {
-                        notified_done.remove(&job.id);
-                        notified_failed.remove(&job.id);
-                    }
-                    _ => {}
+            Event::QueueIdle => return None,
+        };
+        match job.state {
+            JobState::Done if self.announced.insert(job.id.clone()) => {
+                let title = job.title.as_deref().unwrap_or("Download Complete");
+                let out = job.output_path.as_ref().unwrap_or(&job.output_dir);
+                Some(("Download Complete — mDm", format!("{title}\nSaved to: {}", out.display())))
+            }
+            JobState::Failed if self.announced.insert(job.id.clone()) => {
+                let title = job.title.as_deref().unwrap_or("Download Failed");
+                let err = job.error.as_deref().unwrap_or("Encountered an error");
+                Some(("Download Failed — mDm", format!("{title}\n{err}")))
+            }
+            JobState::Queued | JobState::Running => {
+                self.announced.remove(&job.id);
+                None
+            }
+            _ => None,
+        }
+    }
+}
+
+async fn watch_notifications(q: Arc<Queue>) {
+    let mut rx = q.subscribe_events();
+    let mut notifier = Notifier::default();
+    loop {
+        match rx.recv().await {
+            Ok(event) => {
+                let message = notifier.on(event);
+                if let Some((title, body)) = message
+                    && q.config().notifications_enabled
+                {
+                    send_system_notification(title, &body);
                 }
             }
+            // A burst of progress events: skip what was missed, keep going.
+            Err(RecvError::Lagged(n)) => tracing::debug!("notifications skipped {n} events"),
+            Err(RecvError::Closed) => return,
         }
-    });
+    }
 }
 
 fn now_unix_secs() -> u64 {
@@ -216,14 +355,17 @@ fn now_unix_secs() -> u64 {
         .unwrap_or(0)
 }
 
-fn spawn_ytdlp_auto_updater(
+/// Runs next to the server, so a slow or missing network never keeps the UI
+/// from opening: install what is missing, then update yt-dlp.
+async fn setup_binaries(
     q: Arc<Queue>,
     ytdlp_update: Arc<tokio::sync::RwLock<YtdlpUpdateState>>,
 ) {
-    tokio::spawn(async move {
-        // Let the server and UI boot immediately before touching the network.
-        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-
+    {
+        let cfg = q.config();
+        for st in mdm_bins::Installer::new(&cfg).ensure_all(&cfg).await {
+            tracing::info!("{}: {:?}", st.name, st.action);
+        }
         let cfg = q.config();
         let (channel, _) = mdm_bins::ytdlp_repo_for_channel(&cfg.ytdlp_update_channel);
         if !cfg.ytdlp_auto_update {
@@ -283,96 +425,46 @@ fn spawn_ytdlp_auto_updater(
             }
         }
 
-        if let Some(ver) = notify_ver {
-            if cfg.notifications_enabled {
+        if let Some(ver) = notify_ver
+            && cfg.notifications_enabled {
                 send_system_notification(
                     "yt-dlp Updated — mDm",
                     &format!("Media extractor updated to version {ver}"),
-                    None,
                 );
             }
-        }
-    });
-}
-
-pub async fn serve(q: Arc<Queue>, addr: &str) -> std::io::Result<()> {
-    serve_with_shutdown(q, addr, std::future::pending()).await
-}
-
-pub async fn serve_with_window(
-    q: Arc<Queue>,
-    addr: &str,
-    window_tx: Option<tokio::sync::broadcast::Sender<WindowAction>>,
-) -> std::io::Result<()> {
-    let ytdlp_update = Arc::new(tokio::sync::RwLock::new(YtdlpUpdateState::default()));
-    spawn_notification_watcher(q.clone());
-    spawn_ytdlp_auto_updater(q.clone(), ytdlp_update.clone());
-    let listener = tokio::net::TcpListener::bind(addr).await?;
-    tracing::info!("mdm server listening on http://{addr}");
-    axum::serve(listener, router_with_state(q, window_tx, ytdlp_update))
-        .await
-}
-
-pub async fn serve_with_shutdown(
-    q: Arc<Queue>,
-    addr: &str,
-    shutdown: impl std::future::Future<Output = ()> + Send + 'static,
-) -> std::io::Result<()> {
-    let ytdlp_update = Arc::new(tokio::sync::RwLock::new(YtdlpUpdateState::default()));
-    spawn_notification_watcher(q.clone());
-    spawn_ytdlp_auto_updater(q.clone(), ytdlp_update.clone());
-    let listener = tokio::net::TcpListener::bind(addr).await?;
-    tracing::info!("mdm server listening on http://{addr}");
-    axum::serve(listener, router_with_state(q, None, ytdlp_update))
-        .with_graceful_shutdown(shutdown)
-        .await
+    }
 }
 
 // --- desktop window actions ------------------------------------------------
 
-async fn window_minimize(State(st): State<AppState>) -> StatusCode {
-    if let Some(tx) = &st.window_tx {
-        let _ = tx.send(WindowAction::Minimize);
-        StatusCode::OK
-    } else {
-        StatusCode::NOT_IMPLEMENTED
+fn window_action(st: &AppState, action: WindowAction) -> StatusCode {
+    match &st.window_tx {
+        Some(tx) => {
+            let _ = tx.send(action);
+            StatusCode::OK
+        }
+        None => StatusCode::NOT_IMPLEMENTED,
     }
+}
+
+async fn window_minimize(State(st): State<AppState>) -> StatusCode {
+    window_action(&st, WindowAction::Minimize)
 }
 
 async fn window_maximize(State(st): State<AppState>) -> StatusCode {
-    if let Some(tx) = &st.window_tx {
-        let _ = tx.send(WindowAction::ToggleMaximize);
-        StatusCode::OK
-    } else {
-        StatusCode::NOT_IMPLEMENTED
-    }
+    window_action(&st, WindowAction::ToggleMaximize)
 }
 
 async fn window_close(State(st): State<AppState>) -> StatusCode {
-    if let Some(tx) = &st.window_tx {
-        let _ = tx.send(WindowAction::Close);
-        StatusCode::OK
-    } else {
-        StatusCode::NOT_IMPLEMENTED
-    }
+    window_action(&st, WindowAction::Close)
 }
 
 async fn window_show(State(st): State<AppState>) -> StatusCode {
-    if let Some(tx) = &st.window_tx {
-        let _ = tx.send(WindowAction::Show);
-        StatusCode::OK
-    } else {
-        StatusCode::NOT_IMPLEMENTED
-    }
+    window_action(&st, WindowAction::Show)
 }
 
 async fn window_toggle_floating(State(st): State<AppState>) -> StatusCode {
-    if let Some(tx) = &st.window_tx {
-        let _ = tx.send(WindowAction::ToggleFloating);
-        StatusCode::OK
-    } else {
-        StatusCode::NOT_IMPLEMENTED
-    }
+    window_action(&st, WindowAction::ToggleFloating)
 }
 
 #[derive(serde::Deserialize)]
@@ -385,15 +477,11 @@ async fn window_resize_floating(
     State(st): State<AppState>,
     Json(payload): Json<ResizeFloatingReq>,
 ) -> StatusCode {
-    if let Some(tx) = &st.window_tx {
-        let _ = tx.send(WindowAction::ResizeFloating {
-            width: payload.width,
-            height: payload.height,
-        });
-        StatusCode::OK
-    } else {
-        StatusCode::NOT_IMPLEMENTED
+    let (width, height) = (payload.width, payload.height);
+    if !(16.0..=2000.0).contains(&width) || !(16.0..=2000.0).contains(&height) {
+        return StatusCode::BAD_REQUEST;
     }
+    window_action(&st, WindowAction::ResizeFloating { width, height })
 }
 
 async fn window_state(State(st): State<AppState>) -> Json<serde_json::Value> {
@@ -560,7 +648,7 @@ async fn update_bin(
     }
 
     match res.action {
-        mdm_bins::BinAction::Installed { version, path, sha_ok } => {
+        mdm_bins::BinAction::Installed { version, path } => {
             (
                 StatusCode::OK,
                 Json(json!({
@@ -568,7 +656,7 @@ async fn update_bin(
                     "name": target,
                     "version": version,
                     "path": path,
-                    "sha_ok": sha_ok,
+                    "sha_ok": true,
                     "message": format!("Successfully updated {target} to {version}")
                 })),
             )
@@ -611,392 +699,6 @@ async fn update_bin(
     }
 }
 
-// --- media info ------------------------------------------------------------
-
-#[derive(serde::Deserialize)]
-struct MediaInfoReq {
-    url: String,
-}
-
-#[derive(serde::Serialize)]
-struct MediaFormat {
-    format_id: String,
-    ext: String,
-    resolution: String,
-    filesize_approx: Option<u64>,
-    note: String,
-    height: Option<i64>,
-    vcodec: String,
-    acodec: String,
-    abr: Option<f64>,
-    tbr: Option<f64>,
-    fps: Option<f64>,
-}
-
-#[derive(serde::Serialize)]
-struct MediaInfoResp {
-    title: String,
-    thumbnail: Option<String>,
-    duration: Option<f64>,
-    uploader: Option<String>,
-    extractor: Option<String>,
-    formats: Vec<MediaFormat>,
-}
-
-async fn media_info(
-    State(st): State<AppState>,
-    Json(req): Json<MediaInfoReq>,
-) -> Result<Json<MediaInfoResp>, (StatusCode, String)> {
-    let url = req.url.trim();
-    if url.is_empty() {
-        return Err((StatusCode::BAD_REQUEST, "empty url".into()));
-    }
-
-    let cfg = st.queue.config();
-    let ytdlp_path = match mdm_core::bin_path("yt-dlp", &cfg) {
-        Ok(p) => p,
-        Err(_e) => {
-            let name = url.split('?').next().unwrap_or(url).rsplit('/').next().unwrap_or(url);
-            return Ok(Json(MediaInfoResp {
-                title: name.to_string(),
-                thumbnail: None,
-                duration: None,
-                uploader: None,
-                extractor: None,
-                formats: vec![],
-            }));
-        }
-    };
-
-    let mut cmd = tokio::process::Command::new(ytdlp_path);
-    #[cfg(windows)]
-    cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    cmd.args(["--dump-single-json", "--no-warnings", "--no-config", "--no-check-certificates", "--no-playlist", "--flat-playlist"]);
-
-    if url.contains("youtube.com") || url.contains("youtu.be") {
-        cmd.args(["--extractor-args", "youtube:player_client=default,web,android"]);
-    }
-
-    if let Some(ref js) = mdm_core::find_js_runtime() {
-        let name = js.file_stem().and_then(|s| s.to_str()).unwrap_or("node");
-        cmd.args(["--js-runtimes", &format!("{name}:{}", js.display())]);
-    }
-
-    let mut path_dirs = Vec::new();
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(parent) = exe.parent() {
-            path_dirs.push(parent.join("bin"));
-            path_dirs.push(parent.join("resources").join("bin"));
-            path_dirs.push(parent.to_path_buf());
-        }
-    }
-    path_dirs.push(mdm_core::data_dir().join("bin"));
-    if let Some(ref js) = mdm_core::find_js_runtime() {
-        if let Some(parent) = js.parent() {
-            if !path_dirs.contains(&parent.to_path_buf()) {
-                path_dirs.push(parent.to_path_buf());
-            }
-        }
-    }
-    if let Ok(cur_path) = std::env::var("PATH") {
-        path_dirs.extend(std::env::split_paths(&cur_path));
-    }
-    if let Ok(joined) = std::env::join_paths(&path_dirs) {
-        cmd.env("PATH", joined);
-    }
-
-    cmd.arg(url);
-
-    let output = match cmd.output().await {
-        Ok(o) => o,
-        Err(_) => {
-            let name = url.split('?').next().unwrap_or(url).rsplit('/').next().unwrap_or(url);
-            return Ok(Json(MediaInfoResp {
-                title: name.to_string(),
-                thumbnail: None,
-                duration: None,
-                uploader: None,
-                extractor: None,
-                formats: vec![],
-            }));
-        }
-    };
-
-    if !output.status.success() {
-        let name = url.split('?').next().unwrap_or(url).rsplit('/').next().unwrap_or(url);
-        return Ok(Json(MediaInfoResp {
-            title: name.to_string(),
-            thumbnail: None,
-            duration: None,
-            uploader: None,
-            extractor: None,
-            formats: vec![],
-        }));
-    }
-
-    let val: serde_json::Value = serde_json::from_slice(&output.stdout)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("json parse error: {e}")))?;
-
-    let title = val.get("title").and_then(|v| v.as_str()).unwrap_or(url).to_string();
-    let thumbnail = val.get("thumbnail").and_then(|v| v.as_str()).map(|s| s.to_string());
-    let duration = val.get("duration").and_then(|v| v.as_f64());
-    let uploader = val.get("uploader").and_then(|v| v.as_str()).map(|s| s.to_string());
-    let extractor = val.get("extractor").and_then(|v| v.as_str()).map(|s| s.to_string());
-
-    let mut formats = Vec::new();
-    if let Some(fmts) = val.get("formats").and_then(|v| v.as_array()) {
-        for f in fmts {
-            let fid = f.get("format_id").and_then(|v| v.as_str()).unwrap_or("");
-            if fid.is_empty() { continue; }
-            let ext = f.get("ext").and_then(|v| v.as_str()).unwrap_or("mp4").to_string();
-            let height = f.get("height").and_then(|v| v.as_i64());
-            let vcodec = f.get("vcodec").and_then(|v| v.as_str()).unwrap_or("");
-            let acodec = f.get("acodec").and_then(|v| v.as_str()).unwrap_or("");
-            let abr = f.get("abr").and_then(|v| v.as_f64());
-            let tbr = f.get("tbr").and_then(|v| v.as_f64());
-            let fps = f.get("fps").and_then(|v| v.as_f64());
-
-            let resolution = if let Some(h) = height {
-                format!("{h}p")
-            } else if vcodec == "none" || (vcodec.is_empty() && acodec != "none") {
-                "Audio only".to_string()
-            } else {
-                f.get("resolution").and_then(|v| v.as_str()).unwrap_or("unknown").to_string()
-            };
-
-            let note = f.get("format_note").and_then(|v| v.as_str()).unwrap_or("").to_string();
-            let size = f.get("filesize").and_then(|v| v.as_u64())
-                .or_else(|| f.get("filesize_approx").and_then(|v| v.as_u64()));
-
-            formats.push(MediaFormat {
-                format_id: fid.to_string(),
-                ext,
-                resolution,
-                filesize_approx: size,
-                note,
-                height,
-                vcodec: vcodec.to_string(),
-                acodec: acodec.to_string(),
-                abr,
-                tbr,
-                fps,
-            });
-        }
-    }
-
-    Ok(Json(MediaInfoResp {
-        title,
-        thumbnail,
-        duration,
-        uploader,
-        extractor,
-        formats,
-    }))
-}
-
-// --- playlist info & batch download -----------------------------------------
-
-#[derive(serde::Deserialize)]
-struct PlaylistInfoReq {
-    url: String,
-}
-
-#[derive(serde::Serialize)]
-struct PlaylistItem {
-    index: usize,
-    id: String,
-    title: String,
-    url: String,
-    duration: Option<f64>,
-    duration_string: Option<String>,
-    uploader: Option<String>,
-    thumbnail: Option<String>,
-}
-
-#[derive(serde::Serialize)]
-struct PlaylistInfoResp {
-    is_playlist: bool,
-    title: String,
-    uploader: Option<String>,
-    count: usize,
-    single_video_url: Option<String>,
-    single_video_title: Option<String>,
-    entries: Vec<PlaylistItem>,
-}
-
-fn fmt_sec_to_time(sec: f64) -> String {
-    let total = sec.round() as u64;
-    let s = total % 60;
-    let m = (total / 60) % 60;
-    let h = total / 3600;
-    if h > 0 {
-        format!("{h}:{m:02}:{s:02}")
-    } else {
-        format!("{m}:{s:02}")
-    }
-}
-
-async fn playlist_info(
-    State(st): State<AppState>,
-    Json(req): Json<PlaylistInfoReq>,
-) -> Result<Json<PlaylistInfoResp>, (StatusCode, String)> {
-    let url = req.url.trim();
-    if url.is_empty() {
-        return Err((StatusCode::BAD_REQUEST, "empty url".into()));
-    }
-
-    let cfg = st.queue.config();
-    let ytdlp_path = match mdm_core::bin_path("yt-dlp", &cfg) {
-        Ok(p) => p,
-        Err(e) => return Err((StatusCode::INTERNAL_SERVER_ERROR, format!("yt-dlp binary missing: {e}"))),
-    };
-
-    let mut cmd = tokio::process::Command::new(ytdlp_path);
-    #[cfg(windows)]
-    cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    cmd.args(["--dump-single-json", "--no-warnings", "--no-config", "--no-check-certificates", "--flat-playlist"]);
-
-    if url.contains("youtube.com") || url.contains("youtu.be") {
-        cmd.args(["--extractor-args", "youtube:player_client=default,web,android"]);
-    }
-
-    if let Some(ref js) = mdm_core::find_js_runtime() {
-        let name = js.file_stem().and_then(|s| s.to_str()).unwrap_or("node");
-        cmd.args(["--js-runtimes", &format!("{name}:{}", js.display())]);
-    }
-
-    let mut path_dirs = Vec::new();
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(parent) = exe.parent() {
-            path_dirs.push(parent.join("bin"));
-            path_dirs.push(parent.join("resources").join("bin"));
-            path_dirs.push(parent.to_path_buf());
-        }
-    }
-    path_dirs.push(mdm_core::data_dir().join("bin"));
-    if let Some(ref js) = mdm_core::find_js_runtime() {
-        if let Some(parent) = js.parent() {
-            if !path_dirs.contains(&parent.to_path_buf()) {
-                path_dirs.push(parent.to_path_buf());
-            }
-        }
-    }
-    if let Ok(cur_path) = std::env::var("PATH") {
-        path_dirs.extend(std::env::split_paths(&cur_path));
-    }
-    if let Ok(joined) = std::env::join_paths(&path_dirs) {
-        cmd.env("PATH", joined);
-    }
-
-    cmd.arg(url);
-
-    let output = match cmd.output().await {
-        Ok(o) => o,
-        Err(e) => return Err((StatusCode::INTERNAL_SERVER_ERROR, format!("exec error: {e}"))),
-    };
-
-    if !output.status.success() {
-        let err = String::from_utf8_lossy(&output.stderr);
-        return Err((StatusCode::BAD_REQUEST, format!("yt-dlp failed: {err}")));
-    }
-
-    let val: serde_json::Value = serde_json::from_slice(&output.stdout)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("json parse error: {e}")))?;
-
-    let is_pl = val.get("_type").and_then(|v| v.as_str()) == Some("playlist")
-        || val.get("entries").and_then(|v| v.as_array()).map_or(false, |a| !a.is_empty());
-
-    if !is_pl {
-        return Ok(Json(PlaylistInfoResp {
-            is_playlist: false,
-            title: val.get("title").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-            uploader: val.get("uploader").and_then(|v| v.as_str()).map(|s| s.to_string()),
-            count: 0,
-            single_video_url: None,
-            single_video_title: None,
-            entries: vec![],
-        }));
-    }
-
-    let title = val.get("title").and_then(|v| v.as_str()).unwrap_or("Playlist").to_string();
-    let uploader = val.get("uploader")
-        .or_else(|| val.get("channel"))
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string());
-
-    // Check if the original URL had a specific video ID (e.g. watch?v=XYZ)
-    let single_video_id = if let Some(q) = url.split('?').nth(1) {
-        q.split('&')
-            .find(|pair| pair.starts_with("v="))
-            .map(|pair| pair[2..].to_string())
-    } else {
-        None
-    };
-
-    let mut single_video_url = None;
-    let mut single_video_title = None;
-    let mut entries = Vec::new();
-
-    if let Some(arr) = val.get("entries").and_then(|v| v.as_array()) {
-        for (i, item) in arr.iter().enumerate() {
-            let id = item.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
-            let item_title = item.get("title").and_then(|v| v.as_str()).unwrap_or("Untitled").to_string();
-            let mut item_url = item.get("url").and_then(|v| v.as_str()).unwrap_or("").to_string();
-            if !item_url.starts_with("http") && !id.is_empty() {
-                item_url = format!("https://www.youtube.com/watch?v={id}");
-            }
-
-            if let Some(ref target_id) = single_video_id {
-                if target_id == &id {
-                    single_video_url = Some(item_url.clone());
-                    single_video_title = Some(item_title.clone());
-                }
-            }
-
-            let dur = item.get("duration").and_then(|v| v.as_f64());
-            let dur_str = dur.map(fmt_sec_to_time);
-            let item_uploader = item.get("uploader")
-                .or_else(|| item.get("channel"))
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string());
-
-            let thumb = item.get("thumbnails").and_then(|v| v.as_array()).and_then(|thumbs| {
-                thumbs.last().and_then(|t| t.get("url")).and_then(|u| u.as_str())
-            }).or_else(|| item.get("thumbnail").and_then(|v| v.as_str()))
-            .map(|s| s.to_string())
-            .or_else(|| {
-                if !id.is_empty() {
-                    Some(format!("https://i.ytimg.com/vi/{id}/mqdefault.jpg"))
-                } else {
-                    None
-                }
-            });
-
-            entries.push(PlaylistItem {
-                index: i + 1,
-                id,
-                title: item_title,
-                url: item_url,
-                duration: dur,
-                duration_string: dur_str,
-                uploader: item_uploader,
-                thumbnail: thumb,
-            });
-        }
-    }
-
-    let count = entries.len();
-    Ok(Json(PlaylistInfoResp {
-        is_playlist: true,
-        title,
-        uploader,
-        count,
-        single_video_url,
-        single_video_title,
-        entries,
-    }))
-}
-
 #[derive(serde::Deserialize)]
 struct BatchJobsReq {
     jobs: Vec<mdm_core::NewJobReq>,
@@ -1005,19 +707,28 @@ struct BatchJobsReq {
 #[derive(serde::Serialize)]
 struct BatchJobsResp {
     added: usize,
+    /// Why the others were refused.
+    errors: Vec<String>,
 }
 
 async fn batch_add_jobs(
     State(st): State<AppState>,
     Json(req): Json<BatchJobsReq>,
 ) -> Result<Json<BatchJobsResp>, (StatusCode, String)> {
-    let mut added = 0;
-    for job_req in req.jobs {
-        if st.queue.add(job_req).is_ok() {
-            added += 1;
-        }
+    if req.jobs.len() > 5000 {
+        return Err((StatusCode::BAD_REQUEST, "too many jobs in one request".into()));
     }
-    Ok(Json(BatchJobsResp { added }))
+    blocking(move || {
+        let mut resp = BatchJobsResp { added: 0, errors: Vec::new() };
+        for job_req in req.jobs {
+            match st.queue.add(job_req) {
+                Ok(_) => resp.added += 1,
+                Err(e) => resp.errors.push(e.to_string()),
+            }
+        }
+        Ok(Json(resp))
+    })
+    .await
 }
 
 // --- download settings ------------------------------------------------------
@@ -1034,12 +745,10 @@ async fn torrent_info(
     if !p.is_file() {
         return Err((StatusCode::BAD_REQUEST, format!("not a file: {}", p.display())));
     }
-    if p.extension().and_then(|e| e.to_str()) != Some("torrent") {
+    if !p.extension().is_some_and(|e| e.eq_ignore_ascii_case("torrent")) {
         return Err((StatusCode::BAD_REQUEST, "not a .torrent file".into()));
     }
-    mdm_engine_aria2::torrent_info(&p)
-        .map(Json)
-        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))
+    blocking(move || mdm_engine_aria2::torrent_info(&p).map(Json).map_err(err_reply)).await
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -1052,50 +761,40 @@ struct TorrentUploadReq {
 
 /// Store an uploaded .torrent file under the data dir and return the local
 /// path it can be added from. The bytes are parsed (bencode) before storing.
-async fn upload_torrent(
-    State(_st): State<AppState>,
-    Json(req): Json<TorrentUploadReq>,
-) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(req.b64.trim())
-        .map_err(|e| (StatusCode::BAD_REQUEST, format!("bad base64: {e}")))?;
-    if bytes.is_empty() {
-        return Err((StatusCode::BAD_REQUEST, "empty torrent file".into()));
-    }
-    if bytes.len() > 8 * 1024 * 1024 {
-        return Err((StatusCode::BAD_REQUEST, "torrent file too large (>8 MiB)".into()));
-    }
+async fn upload_torrent(Json(req): Json<TorrentUploadReq>) -> ApiResult<Json<serde_json::Value>> {
+    blocking(move || {
+        let bad = |msg: String| (StatusCode::BAD_REQUEST, msg);
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(req.b64.trim())
+            .map_err(|e| bad(format!("bad base64: {e}")))?;
+        if bytes.len() > MAX_TORRENT {
+            return Err(bad("torrent file too large (>8 MiB)".into()));
+        }
+        // Reject junk before it reaches the disk.
+        mdm_engine_aria2::torrent_info_from_bytes(&bytes)
+            .map_err(|e| bad(format!("not a usable .torrent: {e}")))?;
 
-    // Keep a recognizable, sanitized name; a timestamp prefix avoids collisions.
-    let base = req
-        .name
-        .as_deref()
-        .map(|n| std::path::Path::new(n).file_name().and_then(|s| s.to_str()).unwrap_or("torrent").to_string())
-        .unwrap_or_else(|| "torrent.torrent".to_string());
-    let mut name = base.rsplit_once('.').map(|(s, _)| s).unwrap_or(&base).replace(['/', '\\', ':', '*', '?', '"', '<', '>', '|', ' '], "_");
-    if name.len() > 64 {
-        name.truncate(64);
-    }
+        let file_name = stored_torrent_name(req.name.as_deref());
+        let dir = mdm_core::ensure_dir(&mdm_core::data_dir().join("torrents")).map_err(internal)?;
+        let path = dir.join(&file_name);
+        std::fs::write(&path, &bytes)
+            .map_err(|e| internal(format!("cannot write {}: {e}", path.display())))?;
+        Ok(Json(json!({ "path": path.to_string_lossy(), "name": file_name })))
+    })
+    .await
+}
+
+/// Recognizable but safe; the timestamp avoids collisions.
+fn stored_torrent_name(name: Option<&str>) -> String {
+    let base = name.unwrap_or("torrent").rsplit(['/', '\\']).next().unwrap_or("torrent");
+    let stem = base.rsplit_once('.').map_or(base, |(s, _)| s);
+    let stem: String =
+        mdm_core::safe_file_name(stem).replace(' ', "_").chars().take(48).collect();
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(0);
-    let file_name = format!("{stamp}-{name}.torrent");
-
-    let dir = mdm_core::data_dir().join("torrents");
-    std::fs::create_dir_all(&dir)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("cannot create {}: {e}", dir.display())))?;
-    let path = dir.join(&file_name);
-    std::fs::write(&path, &bytes)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("cannot write {}: {e}", path.display())))?;
-
-    // Reject junk that isn't a parseable .torrent before handing it back.
-    if let Err(e) = mdm_engine_aria2::torrent_info(&path) {
-        let _ = std::fs::remove_file(&path);
-        return Err((StatusCode::BAD_REQUEST, format!("not a usable .torrent: {e}")));
-    }
-
-    Ok(Json(json!({ "path": path.to_string_lossy(), "name": file_name })))
+    format!("{stamp}-{stem}.torrent")
 }
 
 fn deserialize_some<'de, T, D>(deserializer: D) -> Result<Option<T>, D::Error>
@@ -1136,6 +835,7 @@ struct ConfigUpdate {
     aria2_user_agent: Option<Option<String>>,
     #[serde(default, deserialize_with = "deserialize_some")]
     aria2_custom_tracker_url: Option<Option<String>>,
+    ytdlp_cookies_from_browser: Option<String>,
     ytdlp_max_height: Option<u32>,
     ytdlp_merge_format: Option<String>,
     ytdlp_audio_format: Option<String>,
@@ -1159,7 +859,25 @@ async fn put_config(
     State(st): State<AppState>,
     Json(up): Json<ConfigUpdate>,
 ) -> Result<Json<mdm_core::Config>, (StatusCode, String)> {
-    let mut cfg = st.queue.config();
+    let _held = st.config_lock.lock().await;
+    let old = st.queue.config();
+    let autostart = old.autostart;
+    let cfg = blocking(move || {
+        let cfg = apply_update(old, up)?;
+        mdm_core::save_config(&cfg).map_err(internal)?;
+        Ok(cfg)
+    })
+    .await?;
+    if autostart != cfg.autostart {
+        window_action(&st, WindowAction::SetAutostart { enabled: cfg.autostart });
+    }
+    st.queue.replace_config(cfg.clone());
+    st.queue.notify_engines(&cfg).await;
+    Ok(Json(cfg))
+}
+
+/// The new config, or why the update is refused.
+fn apply_update(mut cfg: Config, up: ConfigUpdate) -> ApiResult<Config> {
     if let Some(v) = up.max_concurrent {
         cfg.max_concurrent = v.clamp(1, 16);
     }
@@ -1173,7 +891,7 @@ async fn put_config(
         if let Some(raw) = v {
             let t = raw.trim().to_string();
             let upper = t.to_ascii_uppercase();
-            let num = upper.trim_end_matches(['K', 'M', 'G']);
+            let num = upper.strip_suffix(['K', 'M', 'G']).unwrap_or(&upper);
             if t.is_empty() {
                 cfg.speed_limit = None;
             } else if num.is_empty() || !num.chars().all(|c| c.is_ascii_digit()) {
@@ -1186,7 +904,7 @@ async fn put_config(
         }
     }
     if let Some(proxy) = up.proxy {
-        cfg.proxy = proxy;
+        cfg.proxy = mdm_core::normalize_proxy(proxy.as_deref().unwrap_or("")).map_err(err_reply)?;
     }
     if let Some(v) = up.write_subtitles {
         cfg.write_subtitles = v;
@@ -1245,16 +963,24 @@ async fn put_config(
     if let Some(v) = up.aria2_custom_tracker_url {
         cfg.aria2_custom_tracker_url = v.unwrap_or_default().trim().to_string();
     }
-    if let Some(v) = up.ytdlp_max_height {
-        if matches!(v, 360 | 480 | 720 | 1080 | 1440 | 2160) || v == 0 {
+    if let Some(v) = up.ytdlp_max_height
+        && (matches!(v, 360 | 480 | 720 | 1080 | 1440 | 2160) || v == 0) {
             cfg.ytdlp_max_height = v;
         }
-    }
     if let Some(v) = up.ytdlp_merge_format {
         let s = v.trim().to_ascii_lowercase();
         if matches!(s.as_str(), "mkv" | "mp4" | "webm") {
             cfg.ytdlp_merge_format = s;
         }
+    }
+    if let Some(v) = up.ytdlp_cookies_from_browser {
+        let s = v.trim().to_ascii_lowercase();
+        const BROWSERS: [&str; 9] =
+            ["", "chrome", "brave", "firefox", "edge", "chromium", "opera", "vivaldi", "safari"];
+        if !BROWSERS.contains(&s.as_str()) {
+            return Err((StatusCode::BAD_REQUEST, format!("unknown browser for cookies: {v:?}")));
+        }
+        cfg.ytdlp_cookies_from_browser = s;
     }
     if let Some(v) = up.ytdlp_audio_format {
         let s = v.trim().to_ascii_lowercase();
@@ -1285,7 +1011,9 @@ async fn put_config(
     }
     if let Some(c) = up.accent_color {
         let c_clean = c.trim().to_lowercase();
-        if c_clean.starts_with('#') && (c_clean.len() == 4 || c_clean.len() == 7) {
+        if matches!(c_clean.len(), 4 | 7)
+            && c_clean.strip_prefix('#').is_some_and(|h| h.chars().all(|c| c.is_ascii_hexdigit()))
+        {
             cfg.accent_color = c_clean;
         }
     }
@@ -1301,42 +1029,37 @@ async fn put_config(
     if let Some(v) = up.notification_sound {
         cfg.notification_sound = v;
     }
-    let autostart_changed = match up.autostart {
-        Some(v) => v != cfg.autostart,
-        None => false,
-    };
     if let Some(v) = up.autostart {
         cfg.autostart = v;
     }
     if let Some(dir) = up.output_dir {
-        if dir.as_os_str().is_empty() {
-            return Err((StatusCode::BAD_REQUEST, "output_dir must not be empty".into()));
+        if !dir.is_absolute() {
+            return Err((StatusCode::BAD_REQUEST, "output_dir must be an absolute path".into()));
         }
         if let Err(e) = std::fs::create_dir_all(&dir) {
             return Err((StatusCode::BAD_REQUEST, format!("cannot create {}: {e}", dir.display())));
         }
         cfg.output_dir = dir;
     }
-    mdm_core::save_config(&cfg).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    if autostart_changed {
-        if let Some(tx) = &st.window_tx {
-            let _ = tx.send(WindowAction::SetAutostart { enabled: cfg.autostart });
-        }
-    }
-    st.queue.replace_config(cfg.clone());
-    st.queue.notify_engines(&cfg).await;
-    Ok(Json(cfg))
+    Ok(cfg)
 }
 
-fn err_reply(e: mdm_core::Error) -> (StatusCode, String) {
-    (StatusCode::BAD_REQUEST, e.to_string())
+fn err_reply(e: mdm_core::Error) -> ApiError {
+    let code = match e {
+        mdm_core::Error::Db(_) | mdm_core::Error::Io(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        _ => StatusCode::BAD_REQUEST,
+    };
+    (code, e.to_string())
 }
+
 
 async fn health(State(st): State<AppState>) -> impl IntoResponse {
     let queue = st.queue.db().count_queued().unwrap_or(-1);
     let running = st.queue.db().count_running().unwrap_or(-1);
     Json(json!({
         "ok": true,
+        // Tells mDm apart from whatever else may use the port.
+        "app": "mdm",
         "version": env!("CARGO_PKG_VERSION"),
         "queued": queue,
         "running": running,
@@ -1347,16 +1070,44 @@ async fn add_job(
     State(st): State<AppState>,
     Json(req): Json<NewJobReq>,
 ) -> Result<(StatusCode, Json<Job>), (StatusCode, String)> {
-    st.queue
-        .add(req)
-        .map(|job| (StatusCode::CREATED, Json(job)))
-        .map_err(err_reply)
+    blocking(move || {
+        st.queue.add(req).map(|job| (StatusCode::CREATED, Json(job))).map_err(err_reply)
+    })
+    .await
 }
 
+#[derive(serde::Deserialize)]
+struct ListQuery {
+    /// Comma-separated states, e.g. `running,queued`.
+    state: Option<String>,
+    limit: Option<u32>,
+    #[serde(default)]
+    offset: u32,
+}
+
+/// Newest first; everything unless filtered or paged.
 async fn list_jobs(
     State(st): State<AppState>,
-) -> Result<Json<Vec<Job>>, (StatusCode, String)> {
-    st.queue.list(None).map(Json).map_err(err_reply)
+    Query(query): Query<ListQuery>,
+) -> ApiResult<Json<Vec<Job>>> {
+    let states = match query.state.as_deref().filter(|s| !s.is_empty()) {
+        Some(list) => Some(
+            list.split(',')
+                .map(|s| {
+                    JobState::parse(s.trim())
+                        .ok_or_else(|| (StatusCode::BAD_REQUEST, format!("unknown state '{s}'")))
+                })
+                .collect::<ApiResult<Vec<_>>>()?,
+        ),
+        None => None,
+    };
+    blocking(move || {
+        st.queue
+            .list_page(states.as_deref(), query.limit, query.offset)
+            .map(Json)
+            .map_err(err_reply)
+    })
+    .await
 }
 
 async fn get_job(
@@ -1456,15 +1207,14 @@ fn reveal_in_folder(path: &std::path::Path) -> std::io::Result<()> {
                     launched = true;
                 }
             }
-            if !launched {
-                if std::process::Command::new("nautilus")
+            if !launched
+                && std::process::Command::new("nautilus")
                     .arg("--select")
                     .arg(path)
                     .spawn()
                     .is_ok()
-                {
-                    launched = true;
-                }
+            {
+                launched = true;
             }
         }
         if !launched {
@@ -1489,7 +1239,7 @@ async fn open_job_folder(
     let target_path = if let Some(p) = job.output_path.as_ref().filter(|p| p.exists()) {
         p.clone()
     } else if let Some(title) = &job.title {
-        let candidate = job.output_dir.join(title);
+        let candidate = job.output_dir.join(mdm_core::safe_file_name(title));
         if candidate.exists() {
             candidate
         } else {
@@ -1520,43 +1270,40 @@ async fn open_job_folder(
     Ok(StatusCode::OK)
 }
 
-async fn ws_events(
-    ws: WebSocketUpgrade,
-    State(st): State<AppState>,
-) -> impl IntoResponse {
-    ws.on_upgrade(move |socket| ws_forward(socket, st))
+async fn ws_events(ws: WebSocketUpgrade, State(st): State<AppState>) -> impl IntoResponse {
+    ws.protocols([auth::WS_PROTOCOL]).on_upgrade(move |socket| ws_forward(socket, st))
+}
+
+async fn send_snapshot(socket: &mut WebSocket, st: &AppState) -> bool {
+    let queue = st.queue.clone();
+    let Ok(jobs) = blocking(move || queue.list(None).map_err(err_reply)).await else { return false };
+    let payload = json!({ "type": "snapshot", "jobs": jobs }).to_string();
+    socket.send(Message::Text(payload.into())).await.is_ok()
 }
 
 async fn ws_forward(mut socket: WebSocket, st: AppState) {
-    // Initial snapshot.
-    match st.queue.list(None) {
-        Ok(jobs) => {
-            let payload = json!({ "type": "snapshot", "jobs": jobs }).to_string();
-            if socket.send(Message::Text(payload.into())).await.is_err() {
-                return;
-            }
-        }
-        Err(_) => return,
-    }
-
+    // Subscribed before the snapshot is taken, so nothing falls in between.
     let mut rx = st.queue.subscribe_events();
+    if !send_snapshot(&mut socket, &st).await {
+        return;
+    }
     loop {
         tokio::select! {
             biased;
+            _ = st.shutdown.cancelled() => return,
             ev = rx.recv() => {
-                match ev {
-                    Ok(event) => {
-                        let text = match &event {
-                            Event::JobUpdated { job } => json!({ "type": "job_updated", "job": job }).to_string(),
-                            Event::JobRemoved { id } => json!({ "type": "job_removed", "id": id }).to_string(),
-                            Event::QueueIdle => json!({ "type": "queue_idle" }).to_string(),
-                        };
-                        if socket.send(Message::Text(text.into())).await.is_err() {
-                            return;
-                        }
+                let text = match ev {
+                    Ok(Event::JobUpdated { job }) => json!({ "type": "job_updated", "job": job }),
+                    Ok(Event::JobRemoved { id }) => json!({ "type": "job_removed", "id": id }),
+                    Ok(Event::QueueIdle) => json!({ "type": "queue_idle" }),
+                    // Fell behind: the client missed changes, so start it afresh.
+                    Err(RecvError::Lagged(_)) => {
+                        if send_snapshot(&mut socket, &st).await { continue } else { return }
                     }
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+                    Err(RecvError::Closed) => return,
+                };
+                if socket.send(Message::Text(text.to_string().into())).await.is_err() {
+                    return;
                 }
             }
             msg = socket.recv() => {
@@ -1596,14 +1343,15 @@ pub struct OpenBrowserReq {
 
 fn find_extension_dir() -> Option<std::path::PathBuf> {
     // 1. Next to current executable (installed or portable package)
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(parent) = exe.parent() {
-            let candidate = parent.join("extension");
-            if candidate.join("manifest.json").exists() {
-                return Some(candidate);
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(parent) = exe.parent() {
+            // The second one is where macOS keeps it inside of an .app.
+            for candidate in [parent.join("extension"), parent.join("../Resources/extension")] {
+                if candidate.join("manifest.json").exists() {
+                    return Some(candidate);
+                }
             }
         }
-    }
 
     // 2. Current working directory or relative project roots
     if let Ok(cwd) = std::env::current_dir() {
@@ -1759,11 +1507,10 @@ async fn get_extension_status() -> Result<Json<ExtensionStatusResp>, (StatusCode
     let mut version = None;
     if let Some(ref dir) = ext_dir {
         let manifest_file = dir.join("manifest.json");
-        if let Ok(content) = std::fs::read_to_string(&manifest_file) {
-            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&content) {
+        if let Ok(content) = std::fs::read_to_string(&manifest_file)
+            && let Ok(val) = serde_json::from_str::<serde_json::Value>(&content) {
                 version = val.get("version").and_then(|v| v.as_str()).map(|s| s.to_string());
             }
-        }
     }
 
     let browsers = detect_installed_browsers();
@@ -1793,20 +1540,10 @@ async fn open_browser_extension(
     }
 
     // Launch the browser with its extensions URL
-    #[cfg(target_os = "windows")]
-    {
-        std::process::Command::new(&exe)
-            .arg(&target.extensions_url)
-            .spawn()
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("Failed to launch {}: {e}", target.name)))?;
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        std::process::Command::new(&exe)
-            .arg(&target.extensions_url)
-            .spawn()
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("Failed to launch {}: {e}", target.name)))?;
-    }
+    std::process::Command::new(&exe)
+        .arg(&target.extensions_url)
+        .spawn()
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("Failed to launch {}: {e}", target.name)))?;
 
     Ok(Json(json!({
         "ok": true,
@@ -1823,30 +1560,4 @@ async fn open_extension_folder() -> Result<Json<serde_json::Value>, (StatusCode,
         "ok": true,
         "path": ext_dir.to_string_lossy().to_string()
     })))
-}
-
-// Keep JobState referenced (Phase 1 okay) to avoid dead import warnings.
-#[allow(dead_code)]
-fn _uses(s: JobState) -> &'static str {
-    s.as_str()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::ConfigUpdate;
-
-    #[test]
-    fn config_update_distinguishes_null_from_missing() {
-        let missing: ConfigUpdate = serde_json::from_str("{}").unwrap();
-        assert!(missing.speed_limit.is_none());
-        assert!(missing.proxy.is_none());
-
-        let cleared: ConfigUpdate = serde_json::from_str(r#"{"speed_limit":null,"proxy":null}"#).unwrap();
-        assert_eq!(cleared.speed_limit, Some(None));
-        assert_eq!(cleared.proxy, Some(None));
-
-        let set: ConfigUpdate = serde_json::from_str(r#"{"speed_limit":"5M","proxy":"http://127.0.0.1:8080"}"#).unwrap();
-        assert_eq!(set.speed_limit, Some(Some("5M".into())));
-        assert_eq!(set.proxy, Some(Some("http://127.0.0.1:8080".into())));
-    }
 }

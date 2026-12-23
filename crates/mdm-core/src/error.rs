@@ -17,6 +17,10 @@ pub enum Error {
     #[error("binary '{name}' not found ({hint})")]
     BinMissing { name: String, hint: String },
 
+    /// Rejected user or client input.
+    #[error("{0}")]
+    Invalid(String),
+
     #[error("engine: {0}")]
     Engine(String),
 }

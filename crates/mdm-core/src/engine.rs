@@ -1,4 +1,6 @@
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use async_trait::async_trait;
@@ -45,12 +47,14 @@ pub struct ResolveInfo {
 
 /// Per-job message stream back to the queue manager.
 #[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)] // short-lived messages, nearly all of them patches
 pub enum RunnerMsg {
     Patch { job_id: String, patch: JobPatch },
     Done { job_id: String, result: std::result::Result<JobDone, JobError> },
 }
 
 pub type RunnerTx = tokio::sync::mpsc::UnboundedSender<RunnerMsg>;
+pub type RunnerRx = tokio::sync::mpsc::UnboundedReceiver<RunnerMsg>;
 
 /// What an engine needs to run one job.
 #[derive(Clone)]
@@ -62,6 +66,14 @@ pub struct EngineCtx {
 }
 
 impl EngineCtx {
+    /// A context without a queue behind it: drive an engine directly and read
+    /// what it reports from the receiver.
+    pub fn detached(cfg: Config) -> (EngineCtx, RunnerRx) {
+        let (runner_tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (events, _) = tokio::sync::broadcast::channel(16);
+        (EngineCtx { cfg, cancel: CancellationToken::new(), runner_tx, events }, rx)
+    }
+
     pub fn send_patch(&self, job_id: impl Into<String>, patch: JobPatch) {
         let _ = self.runner_tx.send(RunnerMsg::Patch { job_id: job_id.into(), patch });
     }
@@ -87,7 +99,8 @@ pub trait Engine: Send + Sync + 'static {
     /// engines that read a fresh config per run don't need this.
     async fn update_config(&self, _cfg: &Config) {}
 
-    /// Queue stop: shut engine-owned daemons/processes down.
+    /// Queue stop, after every job was cancelled: shut engine-owned
+    /// daemons/processes down.
     async fn shutdown(&self) {}
 }
 
@@ -121,11 +134,10 @@ fn candidates(name: &str, extra: Option<&[PathBuf]>, include_path: bool) -> Vec<
     if let Some(list) = extra {
         dirs.extend(list.iter().cloned());
     }
-    if include_path {
-        if let Ok(path) = std::env::var("PATH") {
+    if include_path
+        && let Ok(path) = std::env::var("PATH") {
             dirs.extend(std::env::split_paths(&path));
         }
-    }
 
     let mut out = Vec::new();
     for d in dirs {
@@ -142,10 +154,23 @@ fn candidates(name: &str, extra: Option<&[PathBuf]>, include_path: bool) -> Vec<
 static PERM_PROBE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Check whether `dir` exists and is writable by the current user without racing.
+/// The answer is remembered per directory: this runs on every binary lookup
+/// and must not write to disk each time.
 pub fn is_dir_writable(dir: &Path) -> bool {
+    static KNOWN: Mutex<BTreeMap<PathBuf, bool>> = Mutex::new(BTreeMap::new());
     if !dir.is_dir() {
         return false;
     }
+    let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(&writable) = known.get(dir) {
+        return writable;
+    }
+    let writable = probe_dir_writable(dir);
+    known.insert(dir.to_path_buf(), writable);
+    writable
+}
+
+fn probe_dir_writable(dir: &Path) -> bool {
     let seq = PERM_PROBE_SEQ.fetch_add(1, Ordering::Relaxed);
     let test_file = dir.join(format!(".mdm_perm_{}_{}", std::process::id(), seq));
     if std::fs::write(&test_file, b"").is_ok() {
@@ -173,8 +198,8 @@ pub fn find_bin(name: &str, extra: Option<&[PathBuf]>) -> Option<PathBuf> {
     let mut bundled_dirs: Vec<PathBuf> = Vec::new();
     let mut writable_app_bin: Option<PathBuf> = None;
 
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent() {
             let app_bin = if dir.file_name().and_then(|n| n.to_str()) == Some("bin") {
                 dir.to_path_buf()
             } else {
@@ -188,16 +213,12 @@ pub fn find_bin(name: &str, extra: Option<&[PathBuf]>) -> Option<PathBuf> {
             bundled_dirs.push(dir.join("bin"));
             bundled_dirs.push(dir.join("resources").join("bin"));
             bundled_dirs.push(dir.join("resources"));
-            // If running in development (target/debug or target/release), also inspect workspace roots
-            if let Some(target_dir) = dir.parent() {
-                if let Some(ws_root) = target_dir.parent() {
-                    bundled_dirs.push(ws_root.join("bin"));
-                    bundled_dirs.push(ws_root.join("mdm-app").join("src-tauri").join("bin"));
-                    bundled_dirs.push(ws_root.join("crates").join("mdm-bins").join("bin"));
+            // If running in development (target/debug or target/release), also inspect the workspace
+            if let Some(target_dir) = dir.parent()
+                && let Some(ws_root) = target_dir.parent() {
+                    bundled_dirs.push(ws_root.join("mdm-app").join("bin"));
                 }
-            }
         }
-    }
 
     // 2. If app bin dir is writable (effective_bin_dir updates go there), check it first
     if let Some(app_bin) = writable_app_bin {
@@ -323,8 +344,7 @@ mod tests {
             perms.set_mode(0o755);
             std::fs::set_permissions(&fake, perms).unwrap();
         }
-        let mut cfg = Config::default();
-        cfg.bin_dir = Some(dir.clone());
+        let cfg = Config { bin_dir: Some(dir.clone()), ..Config::default() };
         let resolved = bin_path("yt-dlp", &cfg).unwrap();
         assert_eq!(resolved, fake);
         let _ = std::fs::remove_dir_all(&dir);

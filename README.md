@@ -1,12 +1,12 @@
 # mDm — Media Download Manager
 
 <p align="center">
-  <img src="mdm-app/src-tauri/icons/128x128.png" width="96" height="96" alt="mDm Logo">
+  <img src="mdm-app/icons/128x128.png" width="96" height="96" alt="mDm Logo">
 </p>
 
 <p align="center">
   <b>A fast, unified dual-engine media download manager for Linux, macOS & Windows.</b><br>
-  Built with <b>Rust</b>, <b>Tauri v2</b>, <b>yt-dlp</b> (1,000+ streaming sites), and <b>aria2</b> (high-throughput multi-connection HTTP, BitTorrent & Magnet).
+  Built with <b>Rust</b>, <b>egui</b>, <b>yt-dlp</b> (1,000+ streaming sites), and <b>aria2</b> (high-throughput multi-connection HTTP, BitTorrent & Magnet).
 </p>
 
 <p align="center">
@@ -14,7 +14,7 @@
   <a href="https://github.com/habitual69/mdm/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/habitual69/mdm/ci.yml?branch=master&label=CI&style=flat-square" alt="CI Status"></a>
   <img src="https://img.shields.io/badge/Platform-Linux%20%7C%20macOS%20%7C%20Windows-blue?style=flat-square" alt="Platform">
   <img src="https://img.shields.io/badge/Rust-1.80%2B-orange?style=flat-square&logo=rust" alt="Rust">
-  <img src="https://img.shields.io/badge/Tauri-v2-24C8DB?style=flat-square&logo=tauri" alt="Tauri">
+  <img src="https://img.shields.io/badge/UI-egui-E8944A?style=flat-square" alt="egui">
   <img src="https://img.shields.io/badge/Engines-yt--dlp%20%7C%20aria2%20%7C%20ffmpeg-success?style=flat-square" alt="Engines">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-green?style=flat-square" alt="License"></a>
 </p>
@@ -29,7 +29,7 @@
 
 **mDm** combines the extraction power of **yt-dlp** with the raw download throughput of **aria2** into a single, cohesive desktop experience and headless daemon. Whether you are downloading a single 4K video, grabbing an entire 200-song playlist with embedded album artwork, downloading large ISOs over 16 parallel connections, or managing torrents and magnet links, mDm handles it all seamlessly.
 
-mDm operates as a standalone native desktop app (via Tauri v2), a headless background daemon with an embedded Web UI and REST API, and integrates directly with your web browser via a companion Chromium extension.
+mDm operates as a standalone native desktop app (built with egui, no web view), a headless background daemon with an embedded Web UI and REST API, and integrates directly with your web browser via a companion Chromium extension.
 
 ---
 
@@ -84,7 +84,9 @@ mDm operates as a standalone native desktop app (via Tauri v2), a headless backg
 
 - **Companion Browser Extension (Chromium)**:
   - Manifest V3 extension for Google Chrome, Microsoft Edge, Brave, and Chromium browsers.
-  - **IDM-Style Floating Video Button**: Automatically detects playable video elements on web pages and displays a 1-click download bar.
+  - **Download button on videos**: with a quality menu; it can be moved, closed, or switched off for a site.
+  - Takes over file downloads of the browser. Files that need your login stay with the browser.
+  - The toolbar window lists media found on the page and shows running downloads.
   - Right-click context menu integration to quickly download links, images, or media through mDm.
 
 - **Interactive Playlist & Batch Inspector**:
@@ -113,7 +115,7 @@ mDm operates as a standalone native desktop app (via Tauri v2), a headless backg
   - Live upload and download speeds dynamically updated in the tray title and tooltip.
 
 - **Embedded Web UI & REST API**:
-  - Embedded web UI accessible on `http://127.0.0.1:5757` from any local browser or device on your network.
+  - Embedded web UI on `http://127.0.0.1:5757`, for this computer only unless you [open it to your network](#access-and-security).
   - Complete REST API and real-time WebSocket event stream (`/api/events`) for automation and scripting.
 
 ---
@@ -122,12 +124,12 @@ mDm operates as a standalone native desktop app (via Tauri v2), a headless backg
 
 | Platform | Architecture | Supported Formats | Requirements | Notes |
 | :--- | :---: | :--- | :--- | :--- |
-| **Windows 10 / 11** | `x86_64` | • NSIS Installer (`.exe`)<br>• Portable Archive (`.zip`)<br>• Standalone CLI (`.exe`) | Microsoft Edge WebView2 (bundled bootstrapper fallback included) | Full system tray, floating speed widget, Start menu shortcuts, uninstaller |
+| **Windows 10 / 11** | `x86_64` | • NSIS Installer (`.exe`)<br>• Portable Archive (`.zip`)<br>• Standalone CLI (`.exe`) | A graphics driver with DirectX 12, Vulkan or OpenGL | Full system tray, floating speed widget, Start menu shortcuts, uninstaller |
 | **macOS 11+** | `arm64` (Apple Silicon) | • Disk Image (`.dmg`)<br>• Standalone CLI (`.tar.gz`) | macOS 11 or later | Native tray, floating speed widget. Unsigned build — first launch: right-click the app → Open |
-| **Ubuntu / Debian / Mint / Pop!_OS** | `x86_64` | • Debian Package (`.deb`)<br>• Universal AppImage (`.AppImage`)<br>• Standalone CLI (`.tar.gz`) | WebKitGTK 4.1 (`libwebkit2gtk-4.1-dev`) | Native AppIndicator tray integration, desktop entry, auto-mime routing |
+| **Ubuntu / Debian / Mint / Pop!_OS** | `x86_64` | • Debian Package (`.deb`)<br>• Universal AppImage (`.AppImage`)<br>• Standalone CLI (`.tar.gz`) | A graphics driver with Vulkan or OpenGL | Native AppIndicator tray integration, desktop entry, auto-mime routing |
 | **Fedora / RHEL / Arch / Generic Linux** | `x86_64` | • Universal AppImage (`.AppImage`)<br>• Standalone Binaries (`.tar.gz`) | Standard glibc, FUSE (for AppImage) | Runs standalone on any modern Linux desktop environment (GNOME, KDE, XFCE) |
 | **Browser Extension** | Cross-platform | • Chromium Manifest V3 (`.zip`) | Chrome, Edge, Brave, Vivaldi, Opera | Unpacked developer mode loading with 1-click page media interception |
-| **Web / Headless Daemon** | Any | • Web Dashboard (`http://localhost:5757`) | Any modern browser | Accessible locally or over LAN for remote server setups |
+| **Web / Headless Daemon** | Any | • Web Dashboard (`http://localhost:5757`) | Any modern browser | Local by default; LAN access is [opt-in](#access-and-security) |
 
 ---
 
@@ -143,7 +145,6 @@ Download the latest release for your platform from the **[GitHub Releases](https
    - Install the application into `%LOCALAPPDATA%\Programs\mDm Media Download Manager`.
    - Bundle all required engines (`yt-dlp`, `aria2c`, `ffmpeg`, `ffprobe`).
    - Create Start Menu and Desktop shortcuts.
-   - Verify or silently install the Edge WebView2 runtime if missing.
    - Provide an optional uninstaller in Windows Add/Remove Programs.
 
 #### Option 2: Portable ZIP
@@ -257,8 +258,10 @@ mdm daemon
 ## Configuration
 
 Configuration is stored in:
-- **Linux**: `~/.local/share/mdm/config.toml` (or `~/.config/mdm/config.toml`)
+- **Linux**: `~/.local/share/mdm/config.toml`
 - **Windows**: `%APPDATA%\mdm\config.toml`
+
+Set the environment variable `MDM_DATA_DIR` to keep the configuration, the queue and the engines in another folder. A `config.toml` that cannot be read is renamed to `config.toml.invalid` and the defaults are used.
 
 Settings can be edited directly or modified on-the-fly via the Settings tab in the UI or via REST API:
 
@@ -290,20 +293,41 @@ aria2_fallback = true               # Fallback to yt-dlp native if aria2 chunkin
 ytdlp_audio_format = "mp3"          # "mp3" | "flac" | "m4a" | "opus" | "wav"
 embed_metadata = true               # Embed ID3 tags & chapter markers
 embed_thumbnail = true              # Embed front cover album art in audio files
+ytdlp_no_check_certificates = false # true accepts invalid TLS certificates (unsafe)
+
+# Server
+api_addr = "127.0.0.1:5757"         # Read at startup
 ```
 
 ---
 
 ## REST API & WebSocket Events
 
-The embedded server exposes a full REST API on `http://127.0.0.1:5757`:
+The embedded server exposes a full REST API on `http://127.0.0.1:5757`.
+
+### Access and security
+
+Every request except `GET /api/health` and `GET /api/pair` needs the access token. mDm creates it at the first start in the file `api.token` in its data folder (`%APPDATA%\mdm` on Windows, `~/.local/share/mdm` on Linux):
+
+```bash
+curl -H "Authorization: Bearer $(cat ~/.local/share/mdm/api.token)" http://127.0.0.1:5757/api/jobs
+```
+
+- The web UI, the CLI and the browser extension get the token by themselves on this computer. Web pages from other sites are refused.
+- WebSocket clients send it as the second subprotocol: `["mdm", "<token>"]`.
+- To reach mDm from other devices, set `api_addr = "0.0.0.0:5757"` and restart. The token is then no longer handed out: the web UI asks for it once, and the extension has a field for it in its settings. The connection is not encrypted, so do this only on a network you trust.
+- Delete `api.token` and restart mDm to get a new token.
+
+### Endpoints
+
 
 | Method | Endpoint | Description |
 | :--- | :--- | :--- |
-| `GET` | `/api/health` | Health check endpoint returning status and version |
-| `GET` | `/api/jobs` | Retrieve all jobs (supports query parameter `?state=running`) |
-| `POST` | `/api/jobs` | Submit a new download job (`{"url": "...", "kind": "video"}`) |
-| `POST` | `/api/jobs/batch` | Batch submit multiple items (e.g., from playlist extractor) |
+| `GET` | `/api/health` | Status and version (no token needed) |
+| `GET` | `/api/pair` | Token for browser extensions on this computer |
+| `GET` | `/api/jobs` | Retrieve all jobs (`?state=running`, `?limit=50&offset=100`) |
+| `POST` | `/api/jobs` | Submit a new download job (`{"url": "...", "kind": "video", "paused": false}`) |
+| `POST` | `/api/jobs/batch` | Submit several jobs; answers `added` and the `errors` of refused ones |
 | `POST` | `/api/jobs/{id}/pause` | Pause an active download |
 | `POST` | `/api/jobs/{id}/resume` | Resume a paused download |
 | `DELETE` | `/api/jobs/{id}` | Cancel and remove a job from queue |
@@ -311,7 +335,8 @@ The embedded server exposes a full REST API on `http://127.0.0.1:5757`:
 | `GET` | `/api/config` | Fetch current runtime configuration |
 | `PUT` | `/api/config` | Update configuration settings |
 | `GET` | `/api/events` | Real-time WebSocket event stream (`job_created`, `job_progress`, `job_completed`) |
-| `POST` | `/api/window/{action}` | Control desktop window (`minimize`, `toggle-maximize`, `close`, `toggle-floating`) |
+| `POST` | `/api/window/{action}` | Control desktop window (`show`, `minimize`, `maximize`, `close`, `toggle-floating`) |
+| `POST` | `/api/shutdown` | Stop the headless daemon |
 
 ---
 
@@ -327,10 +352,10 @@ mdm/
 │   ├── mdm-bins/          # Cross-platform dependency installer (SHA-256 verified)
 │   ├── mdm-server/        # Axum HTTP REST server, WebSocket broadcaster, embedded Web UI
 │   └── mdm-cli/           # Command-line interface (`mdm setup`, `mdm add`, `mdm ls`)
-├── mdm-app/               # Tauri v2 native desktop shell with system tray & floating widget
-│   └── src-tauri/         # Tauri backend, window controllers, platform configs
-├── extension/             # Companion Chromium extension (IDM-style video detector)
-├── scripts/               # Windows NSIS installer script & automated packaging pipeline
+├── mdm-app/               # Native desktop app (egui): windows, system tray, floating speed widget
+├── extension/             # Companion Chromium extension (video button, link capture)
+├── tests/js/              # Tests of the extension and the web UI (node --test)
+├── scripts/               # Packaging for Windows, Linux and macOS
 └── docs/                  # Application screenshots and documentation assets
 ```
 
@@ -340,20 +365,14 @@ mdm/
 
 ### Prerequisites
 
-- **Rust toolchain** (1.80+ or 2024 edition): [rustup.rs](https://rustup.rs/)
-- **Node.js** (v18+ or v20+): For running Tauri CLI bundler
+- **Rust toolchain** (1.95+): [rustup.rs](https://rustup.rs/)
+- **Node.js** (v22+): Only for the JavaScript tests
 - **Linux Packages** (Ubuntu / Debian):
   ```bash
   sudo apt-get update
   sudo apt-get install -y \
     build-essential \
-    libwebkit2gtk-4.1-dev \
-    libayatana-appindicator3-dev \
-    librsvg2-dev \
-    patchelf \
-    libssl-dev \
-    libgtk-3-dev \
-    squashfs-tools
+    pkg-config
   ```
 
 ### Build Instructions
@@ -363,24 +382,24 @@ mdm/
 git clone https://github.com/habitual69/mdm.git
 cd mdm
 
-# 2. Run automated workspace tests
+# 2. Run the tests (Node.js 22+ for the second line)
 cargo test --workspace
+node --test "tests/js/*.test.mjs"
 
 # 3. Build release CLI binary
 cargo build --release -p mdm-cli
 # Result: target/release/mdm (or mdm.exe)
 
-# 4. Run desktop application in development mode
-cd mdm-app
-npx @tauri-apps/cli dev
+# 4. Run the desktop application
+cargo run -p mdm-app
 
-# 5. Build production Linux packages (.deb & .AppImage)
-npx @tauri-apps/cli build --bundles deb,appimage
-# Result: target/release/bundle/deb/ & target/release/bundle/appimage/
+# 5. Build the Linux packages: .deb, and .AppImage if APPIMAGETOOL names that program
+bash scripts/package-linux.sh
+# Result: dist/
 
-# 6. Build production macOS disk image (.dmg) — on a Mac, or via GitHub Actions
-npx @tauri-apps/cli build --bundles dmg
-# Result: target/release/bundle/dmg/
+# 6. Build the macOS disk image (.dmg), on a Mac
+bash scripts/package-macos.sh
+# Result: dist/
 ```
 
 ### Windows Packaging
@@ -388,7 +407,7 @@ npx @tauri-apps/cli build --bundles dmg
 To package the self-contained Windows NSIS installer and portable ZIP distribution:
 
 ```powershell
-# Compile release binaries and package installer
+# Compile release binaries, fetch the verified engines and package both
 .\scripts\package-windows.ps1
 
 # Result:
@@ -402,8 +421,8 @@ To package the self-contained Windows NSIS installer and portable ZIP distributi
 
 mDm uses GitHub Actions for continuous integration and automated releases:
 
-- **Continuous Integration (`ci.yml`)**: Runs on every push and pull request across `ubuntu-22.04` and `windows-latest`. Compiles all workspace crates and executes unit and integration tests.
-- **Automated Releases (`release.yml`)**: Triggered whenever a version tag (`v*`) is pushed or manually via GitHub `workflow_dispatch`. Automatically compiles:
+- **Continuous Integration (`ci.yml`)**: Runs on every push and pull request on Linux, Windows and macOS: lints, Rust and JavaScript tests, and a check for vulnerable dependencies.
+- **Automated Releases (`release.yml`)**: Triggered whenever a version tag (`v*`) is pushed (it must match the version in `Cargo.toml`) or manually via GitHub `workflow_dispatch`. Automatically compiles:
   - Linux `.deb` installer and universal `.AppImage`
   - Linux standalone CLI and desktop archives (`.tar.gz`)
   - Windows self-contained NSIS installer (`.exe`)
@@ -424,5 +443,5 @@ This project is licensed under the **[MIT License](LICENSE)**.
 ---
 
 <p align="center">
-  <b>mDm — Media Download Manager</b> • Crafted with Rust and Tauri
+  <b>mDm — Media Download Manager</b> • Crafted with Rust and egui
 </p>

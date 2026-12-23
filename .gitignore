@@ -1,7 +1,6 @@
 /target
 /dist
-/bin
-/mdm-app/src-tauri/bin
+/mdm-app/bin
 *.exe
 *.dll
 *.log

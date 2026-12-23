@@ -5,9 +5,28 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
 
+impl Config {
+    /// Where clients on this computer reach the API. A server bound to all
+    /// interfaces (`0.0.0.0`) is contacted through loopback.
+    pub fn client_addr(&self) -> String {
+        match self.api_addr.parse::<std::net::SocketAddr>() {
+            Ok(a) if a.ip().is_unspecified() => format!("127.0.0.1:{}", a.port()),
+            _ => self.api_addr.clone(),
+        }
+    }
+}
+
 /// Application data dir: ~/.local/share/mdm on Linux, %APPDATA%\mdm on
-/// Windows, ~/Library/Application Support/mdm on macOS.
+/// Windows, ~/Library/Application Support/mdm on macOS. `MDM_DATA_DIR`
+/// overrides it (portable setups, tests).
 pub fn data_dir() -> PathBuf {
+    if let Some(dir) = std::env::var_os("MDM_DATA_DIR").filter(|d| !d.is_empty()) {
+        return PathBuf::from(dir);
+    }
+    // Unit tests must never touch a real installation.
+    #[cfg(test)]
+    return std::env::temp_dir().join(format!("mdm-core-tests-{}", std::process::id()));
+    #[cfg(not(test))]
     dirs::data_dir()
         .unwrap_or_else(std::env::temp_dir)
         .join(crate::APP_NAME)
@@ -103,6 +122,9 @@ pub struct Config {
     pub widget_shape: String,
     /// yt-dlp: extract cookies from an installed browser (chrome|brave|firefox|edge|chromium|opera|vivaldi|safari|"").
     pub ytdlp_cookies_from_browser: String,
+    /// yt-dlp: skip TLS certificate checks. Only for networks that intercept
+    /// TLS with a private CA; leave off otherwise. Config file only.
+    pub ytdlp_no_check_certificates: bool,
     /// Desktop notifications enabled (system toast on download complete/failed).
     pub notifications_enabled: bool,
     /// Notification sound chime enabled.
@@ -154,6 +176,7 @@ impl Default for Config {
             accent_color: "#e8934a".into(),
             widget_shape: "pill".into(),
             ytdlp_cookies_from_browser: String::new(),
+            ytdlp_no_check_certificates: false,
             notifications_enabled: true,
             notification_sound: true,
             autostart: false,
@@ -162,27 +185,51 @@ impl Default for Config {
 }
 
 pub fn load_config() -> Result<Config> {
-    let path = config_path();
+    load_config_from(&config_path())
+}
+
+/// A config that no longer parses is set aside as `config.toml.invalid` and
+/// replaced by defaults, so a damaged file can never keep the app from
+/// starting.
+pub fn load_config_from(path: &Path) -> Result<Config> {
     if path.exists() {
-        let raw = fs::read_to_string(&path)?;
-        let cfg: Config = toml::from_str(&raw)
-            .map_err(|e| Error::Config(format!("{}: {}", path.display(), e)))?;
-        Ok(cfg)
-    } else {
-        let cfg = Config::default();
-        save_config(&cfg)?;
-        Ok(cfg)
+        let raw = fs::read_to_string(path)?;
+        match toml::from_str(&raw) {
+            Ok(cfg) => return Ok(cfg),
+            Err(e) => {
+                let kept = path.with_extension("toml.invalid");
+                fs::rename(path, &kept)?;
+                tracing::error!(
+                    "{} is not valid ({e}); kept as {} and starting with defaults",
+                    path.display(),
+                    kept.display()
+                );
+            }
+        }
     }
+    let cfg = Config::default();
+    save_config_to(&cfg, path)?;
+    Ok(cfg)
 }
 
 pub fn save_config(cfg: &Config) -> Result<()> {
-    let path = config_path();
+    save_config_to(cfg, &config_path())
+}
+
+/// Write-then-rename: readers see the old file or the new one, never half.
+pub fn save_config_to(cfg: &Config, path: &Path) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
     let raw = toml::to_string_pretty(cfg)
         .map_err(|e| Error::Config(format!("serialize: {}", e)))?;
-    fs::write(&path, raw)?;
+    let tmp = path.with_extension(format!("tmp{}", uuid::Uuid::new_v4().simple()));
+    // The proxy setting may embed credentials: keep the file private.
+    crate::security::write_private(&tmp, raw.as_bytes())?;
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e.into());
+    }
     Ok(())
 }
 
@@ -191,4 +238,38 @@ pub fn save_config(cfg: &Config) -> Result<()> {
 pub fn ensure_dir(p: &Path) -> Result<PathBuf> {
     fs::create_dir_all(p)?;
     Ok(p.to_path_buf())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_roundtrips_without_leftovers() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let mut cfg = load_config_from(&path).unwrap();
+        cfg.max_concurrent = 7;
+        save_config_to(&cfg, &path).unwrap();
+        assert_eq!(load_config_from(&path).unwrap().max_concurrent, 7);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn clients_use_loopback() {
+        let addr = |a: &str| Config { api_addr: a.into(), ..Config::default() }.client_addr();
+        assert_eq!(addr("0.0.0.0:5757"), "127.0.0.1:5757");
+        assert_eq!(addr("127.0.0.1:6000"), "127.0.0.1:6000");
+        assert_eq!(addr("localhost:5757"), "localhost:5757");
+    }
+
+    #[test]
+    fn damaged_config_is_set_aside_not_fatal() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(&path, "max_concurrent = [oops").unwrap();
+        assert_eq!(load_config_from(&path).unwrap().max_concurrent, 3);
+        let kept = fs::read_to_string(dir.path().join("config.toml.invalid")).unwrap();
+        assert_eq!(kept, "max_concurrent = [oops");
+    }
 }

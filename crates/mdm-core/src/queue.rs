@@ -13,6 +13,7 @@ use crate::engine::{Engine, EngineCtx, JobDone, JobError, RunnerMsg, RunnerTx};
 use crate::error::{Error, Result};
 use crate::events::Event;
 use crate::model::{EngineKind, Job, JobKind, JobPatch, JobState, now_millis};
+use crate::security::{cookie_file, normalize_url, write_private};
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct NewJobReq {
@@ -32,6 +33,9 @@ pub struct NewJobReq {
     /// Optional filename or display title (from extension or user).
     #[serde(default)]
     pub title: Option<String>,
+    /// Add without starting ("download later").
+    #[serde(default)]
+    pub paused: bool,
 }
 
 enum Cmd {
@@ -70,6 +74,7 @@ impl Queue {
         if stale > 0 {
             info!("resumed {stale} unfinished job(s) from previous session");
         }
+        remove_orphaned_cookies(&db);
 
         let mut map = HashMap::new();
         for e in engines {
@@ -94,7 +99,12 @@ impl Queue {
             cmd_tx,
         });
 
-        let state = ManagerShared { inner: inner.clone(), running: HashMap::new(), removals: HashSet::new() };
+        let state = ManagerShared {
+            inner: inner.clone(),
+            running: HashMap::new(),
+            removals: HashSet::new(),
+            idle: false,
+        };
         tokio::spawn(async move {
             manager_loop(state, &mut runner_rx, &mut cmd_rx).await;
         });
@@ -107,13 +117,13 @@ impl Queue {
     }
 
     pub fn config(&self) -> Config {
-        self.inner.cfg.read().unwrap().clone()
+        self.inner.config()
     }
 
     /// Hot-swaps the in-memory config (settings page); callers persist to
     /// disk separately.
     pub fn replace_config(&self, cfg: Config) {
-        *self.inner.cfg.write().unwrap() = cfg;
+        *self.inner.cfg.write().unwrap_or_else(|e| e.into_inner()) = cfg;
     }
 
     /// Push a swapped config to engines that own long-lived state (aria2
@@ -128,12 +138,10 @@ impl Queue {
         &self.inner.db
     }
 
-    pub fn add(&self, req: NewJobReq) -> Result<Job> {
-        if req.url.trim().is_empty() {
-            return Err(Error::Engine("empty URL".into()));
-        }
-        if req.url.trim().starts_with('-') && !req.url.contains(':') {
-            return Err(Error::Engine("refusing flag-like URL".into()));
+    pub fn add(&self, mut req: NewJobReq) -> Result<Job> {
+        req.url = normalize_url(&req.url)?;
+        if req.output_dir.as_ref().is_some_and(|d| !d.is_absolute()) {
+            return Err(Error::Invalid("output_dir must be an absolute path".into()));
         }
         let kind = req.kind.unwrap_or_else(|| {
             if let Some(ref fmt) = req.format {
@@ -172,7 +180,7 @@ impl Queue {
             _ => kind,
         };
 
-        let cfg = self.inner.cfg.read().unwrap();
+        let cfg = self.inner.config();
         let base_dir = req.output_dir.unwrap_or_else(|| cfg.output_dir.clone());
         let category = crate::model::category_for_with_title(&req.url, req.title.as_deref(), kind);
         let final_dir = if base_dir.ends_with(category) {
@@ -195,28 +203,30 @@ impl Queue {
             }
             _ => req.format.unwrap_or_else(|| "best".into()),
         };
-        let mut job = Job::new(
-            req.url.trim(),
-            kind,
-            final_dir,
-            initial_format,
-        );
+        let mut job = Job::new(req.url, kind, final_dir, initial_format);
+        if req.paused {
+            job.state = JobState::Paused;
+        }
         job.select_files = req.select_files.clone().filter(|l| !l.is_empty());
         if let Some(t) = req.title.clone().filter(|s| !s.trim().is_empty()) {
             job.title = Some(t.trim().to_string());
         }
 
         if let Some(cookie_data) = req.cookies.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            let cookie_dir = crate::config::data_dir().join("cookies");
-            let _ = std::fs::create_dir_all(&cookie_dir);
-            let _ = std::fs::write(crate::config::data_dir().join("cookies.txt"), cookie_data);
-            if let Some(host) = req.url.split("://").nth(1).and_then(|s| s.split('/').next()).and_then(|s| s.split(':').next()) {
-                let host_clean: String = host.chars().map(|c| if c.is_alphanumeric() || c == '.' || c == '-' { c } else { '_' }).collect();
-                let _ = std::fs::write(cookie_dir.join(format!("{host_clean}.txt")), cookie_data);
+            // Only yt-dlp reads cookie jars; don't store secrets nobody uses.
+            if job.engine == EngineKind::Ytdlp {
+                let path = cookie_file(&job.id);
+                if let Some(dir) = path.parent() {
+                    std::fs::create_dir_all(dir)?;
+                }
+                write_private(&path, cookie_data.as_bytes())?;
             }
         }
 
-        self.inner.db.insert_job(&job)?;
+        if let Err(e) = self.inner.db.insert_job(&job) {
+            forget_cookies(&job.id);
+            return Err(e);
+        }
         let _ = self.inner.events.send(Event::JobUpdated { job: Box::new(job.clone()) });
         let _ = self.inner.cmd_tx.send(Cmd::Wake);
         Ok(job)
@@ -228,6 +238,15 @@ impl Queue {
 
     pub fn list(&self, states: Option<&[JobState]>) -> Result<Vec<Job>> {
         self.inner.db.list_jobs(states)
+    }
+
+    pub fn list_page(
+        &self,
+        states: Option<&[JobState]>,
+        limit: Option<u32>,
+        offset: u32,
+    ) -> Result<Vec<Job>> {
+        self.inner.db.list_jobs_page(states, limit, offset)
     }
 
     pub async fn pause(&self, id: &str) -> Result<()> {
@@ -264,13 +283,15 @@ impl Queue {
         self.cmd(|reply| Cmd::Remove { id: id.into(), reply }).await
     }
 
+    /// Stop every job, then the engines. Interrupted jobs keep their `running`
+    /// row and are picked up again on the next start.
     pub async fn shutdown(&self) {
+        let (tx, rx) = oneshot::channel();
+        let _ = self.inner.cmd_tx.send(Cmd::Shutdown { reply: tx });
+        let _ = tokio::time::timeout(Duration::from_secs(6), rx).await;
         for e in self.inner.engines.values() {
             e.shutdown().await;
         }
-        let (tx, rx) = oneshot::channel();
-        let _ = self.inner.cmd_tx.send(Cmd::Shutdown { reply: tx });
-        let _ = tokio::time::timeout(Duration::from_secs(5), rx).await;
     }
 
     async fn cmd(&self, mk: impl FnOnce(oneshot::Sender<Result<()>>) -> Cmd) -> Result<()> {
@@ -284,10 +305,40 @@ impl Queue {
     }
 }
 
+impl Inner {
+    fn config(&self) -> Config {
+        self.cfg.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+}
+
+fn forget_cookies(job_id: &str) {
+    let _ = std::fs::remove_file(cookie_file(job_id));
+}
+
+/// Drop jars whose job is finished or gone (crash between the two steps).
+/// Only files named like a job id are ours to delete.
+fn remove_orphaned_cookies(db: &Db) {
+    let Ok(entries) = std::fs::read_dir(crate::config::data_dir().join("cookies")) else {
+        return;
+    };
+    for path in entries.flatten().map(|e| e.path()) {
+        let Some(id) = path.file_stem().and_then(|s| s.to_str()) else { continue };
+        if uuid::Uuid::parse_str(id).is_err() {
+            continue;
+        }
+        let needed = !matches!(db.get_job(id), Ok(None) | Ok(Some(Job { state: JobState::Done, .. })));
+        if !needed {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
+
 struct ManagerShared {
     inner: Arc<Inner>,
     running: HashMap<String, CancellationToken>,
     removals: HashSet<String>,
+    /// Last announced idle state, so `QueueIdle` fires once per transition.
+    idle: bool,
 }
 
 impl ManagerShared {
@@ -323,11 +374,12 @@ async fn manager_loop(
             }
             cmd = cmd_rx.recv() => {
                 match cmd {
-                    Some(c) => {
-                        if handle_cmd(&mut st, c).await {
-                            break;
-                        }
+                    Some(Cmd::Shutdown { reply }) => {
+                        stop_running(&mut st, runner_rx).await;
+                        let _ = reply.send(());
+                        break;
                     }
+                    Some(c) => handle_cmd(&mut st, c).await,
                     None => break,
                 }
             }
@@ -339,13 +391,36 @@ async fn manager_loop(
     debug!("queue manager stopped");
 }
 
+/// Cancel all jobs and wait until their processes are really gone. A job that
+/// completes in this window is still recorded; cancelled ones stay `running`.
+async fn stop_running(st: &mut ManagerShared, runner_rx: &mut mpsc::UnboundedReceiver<RunnerMsg>) {
+    for token in st.running.values() {
+        token.cancel();
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !st.running.is_empty() {
+        match tokio::time::timeout_at(deadline, runner_rx.recv()).await {
+            Ok(Some(RunnerMsg::Done { job_id, result: Err(_) })) if !st.removals.contains(&job_id) => {
+                st.running.remove(&job_id);
+            }
+            Ok(Some(RunnerMsg::Done { job_id, result })) => finalize(st, &job_id, result),
+            Ok(Some(RunnerMsg::Patch { .. })) => {}
+            Ok(None) => break,
+            Err(_) => {
+                warn!("{} job(s) did not stop in time", st.running.len());
+                break;
+            }
+        }
+    }
+}
+
 fn resolve_engine(st: &ManagerShared, job: &Job) -> Arc<dyn Engine> {
     let kind = EngineKind::from_job_kind(job.kind);
     st.inner.engines[&kind].clone()
 }
 
 async fn admit(st: &mut ManagerShared) {
-    let max = st.inner.cfg.read().unwrap().max_concurrent.max(1) as usize;
+    let max = st.inner.config().max_concurrent.max(1) as usize;
     while st.running.len() < max {
         let job = match st.inner.db.claim_next_queued() {
             Ok(Some(j)) => j,
@@ -360,7 +435,7 @@ async fn admit(st: &mut ManagerShared) {
         let token = CancellationToken::new();
         st.running.insert(job.id.clone(), token.clone());
         let ctx = EngineCtx {
-            cfg: st.inner.cfg.read().unwrap().clone(),
+            cfg: st.inner.config(),
             cancel: token,
             runner_tx: st.inner.runner_tx.clone(),
             events: st.inner.events.clone(),
@@ -374,9 +449,11 @@ async fn admit(st: &mut ManagerShared) {
         });
     }
 
-    if st.running.is_empty() && st.inner.db.count_queued().unwrap_or(0) == 0 {
+    let idle = st.running.is_empty() && st.inner.db.count_queued().unwrap_or(0) == 0;
+    if idle && !st.idle {
         st.emit(Event::QueueIdle);
     }
+    st.idle = idle;
 }
 
 fn finalize(st: &mut ManagerShared, job_id: &str, result: std::result::Result<JobDone, JobError>) {
@@ -390,8 +467,7 @@ fn finalize(st: &mut ManagerShared, job_id: &str, result: std::result::Result<Jo
                 engine.remove(&job).await;
             });
         }
-        let _ = st.inner.db.delete_job(job_id);
-        st.emit(Event::JobRemoved { id: job_id.into() });
+        delete_and_emit(st, job_id);
         return;
     }
 
@@ -403,6 +479,7 @@ fn finalize(st: &mut ManagerShared, job_id: &str, result: std::result::Result<Jo
             patch.title = done.title;
             patch.clear_error = true;
             apply_and_emit(st, patch);
+            forget_cookies(job_id);
         }
         Err(JobError::Cancelled) => {
             if let Ok(Some(job)) = st.inner.db.get_job(job_id)
@@ -420,7 +497,7 @@ fn finalize(st: &mut ManagerShared, job_id: &str, result: std::result::Result<Jo
                 .flatten()
                 .map(|j| j.retries)
                 .unwrap_or(0);
-            let max = st.inner.cfg.read().unwrap().max_retries as i64;
+            let max = st.inner.config().max_retries as i64;
             let msg = err.message();
             match err {
                 JobError::Retry(_) if retries < max => {
@@ -444,6 +521,14 @@ fn finalize(st: &mut ManagerShared, job_id: &str, result: std::result::Result<Jo
     }
 }
 
+fn delete_and_emit(st: &mut ManagerShared, job_id: &str) {
+    if let Err(e) = st.inner.db.delete_job(job_id) {
+        warn!("db delete failed: {e}");
+    }
+    forget_cookies(job_id);
+    st.emit(Event::JobRemoved { id: job_id.into() });
+}
+
 fn apply_and_emit(st: &mut ManagerShared, patch: JobPatch) {
     match st.inner.db.apply_patch(&patch) {
         Ok(Some(job)) => st.emit(Event::JobUpdated { job: Box::new(job) }),
@@ -452,24 +537,13 @@ fn apply_and_emit(st: &mut ManagerShared, patch: JobPatch) {
     }
 }
 
-async fn handle_cmd(st: &mut ManagerShared, cmd: Cmd) -> bool {
+async fn handle_cmd(st: &mut ManagerShared, cmd: Cmd) {
     match cmd {
-        Cmd::Wake => {
-            admit(st).await;
-            false
-        }
-        Cmd::Shutdown { reply } => {
-            for token in st.running.values() {
-                token.cancel();
-            }
-            st.running.clear();
-            let _ = reply.send(());
-            true
-        }
+        Cmd::Wake => admit(st).await,
+        Cmd::Shutdown { .. } => unreachable!("handled by manager_loop"),
         Cmd::Pause { id, reply } => {
             let result = pause(st, &id).await;
             let _ = reply.send(result);
-            false
         }
         Cmd::Resume { id, reply } => {
             let result = resume(st, &id);
@@ -478,7 +552,6 @@ async fn handle_cmd(st: &mut ManagerShared, cmd: Cmd) -> bool {
             if ok {
                 admit(st).await;
             }
-            false
         }
         Cmd::Remove { id, reply } => {
             let result = remove(st, &id).await;
@@ -487,7 +560,6 @@ async fn handle_cmd(st: &mut ManagerShared, cmd: Cmd) -> bool {
             if ok {
                 admit(st).await;
             }
-            false
         }
     }
 }
@@ -545,17 +617,15 @@ async fn remove(st: &mut ManagerShared, id: &str) -> Result<()> {
         .get_job(id)?
         .ok_or_else(|| Error::Engine(format!("job {id} not found")))?;
 
-    let engine = resolve_engine(st, &job);
-    engine.remove(&job).await;
-
-    if job.state == JobState::Running && st.running.contains_key(id) {
+    if let Some(token) = st.running.get(id) {
+        // Still owned by its runner: cancel, and let `finalize` clean up the
+        // engine side and the row once the runner has let go.
         st.removals.insert(id.to_string());
-        if let Some(token) = st.running.get(id) {
-            token.cancel();
-        }
+        token.cancel();
     } else {
-        let _ = st.inner.db.delete_job(id);
-        st.emit(Event::JobRemoved { id: id.to_string() });
+        let engine = resolve_engine(st, &job);
+        engine.remove(&job).await;
+        delete_and_emit(st, id);
     }
     Ok(())
 }
@@ -613,8 +683,7 @@ mod tests {
             removed: removed_aria2.clone(),
         });
 
-        let mut cfg = Config::default();
-        cfg.max_concurrent = 0; // Prevent auto-admitting so it stays queued
+        let cfg = Config { max_concurrent: 0, ..Config::default() }; // Prevent auto-admitting so it stays queued
         let q = Queue::new_with_db(cfg, vec![e1, e2], db).unwrap();
 
         let job = q
@@ -626,6 +695,7 @@ mod tests {
                 output_dir: None,
                 cookies: None,
                 title: None,
+                paused: false,
             })
             .unwrap();
         let job_id = job.id;
@@ -657,8 +727,7 @@ mod tests {
             removed: removed_aria2.clone(),
         });
 
-        let mut cfg = Config::default();
-        cfg.max_concurrent = 1;
+        let cfg = Config { max_concurrent: 1, ..Config::default() };
         let q = Queue::new_with_db(cfg, vec![e1, e2], db).unwrap();
 
         let job = q
@@ -670,6 +739,7 @@ mod tests {
                 output_dir: None,
                 cookies: None,
                 title: None,
+                paused: false,
             })
             .unwrap();
         let job_id = job.id;
@@ -680,12 +750,124 @@ mod tests {
         // Remove the running job
         q.remove(&job_id).await.unwrap();
 
-        // Verify engine.remove was called
+        // The runner is cancelled first; finalize then cleans up.
+        tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(removed_ytdlp.load(Ordering::SeqCst));
-
-        // Wait for manager finalize loop to process cancellation
-        tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(q.get(&job_id).unwrap().is_none());
+    }
+
+    /// Finishes, fails or hangs depending on the URL.
+    struct ScriptedEngine(EngineKind);
+
+    #[async_trait]
+    impl Engine for ScriptedEngine {
+        fn engine_kind(&self) -> EngineKind {
+            self.0
+        }
+
+        async fn run(&self, job: Job, ctx: EngineCtx) -> std::result::Result<JobDone, JobError> {
+            if job.url.contains("ok") {
+                return Ok(JobDone::default());
+            }
+            if job.url.contains("flaky") {
+                return Err(JobError::Retry("try again".into()));
+            }
+            ctx.cancel.cancelled().await;
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            Err(JobError::Cancelled)
+        }
+    }
+
+    fn scripted(tag: &str) -> Arc<Queue> {
+        let engines: Vec<Arc<dyn Engine>> = vec![
+            Arc::new(ScriptedEngine(EngineKind::Ytdlp)),
+            Arc::new(ScriptedEngine(EngineKind::Aria2)),
+        ];
+        Queue::new_with_db(Config::default(), engines, tmp_db(tag)).unwrap()
+    }
+
+    fn req(url: &str) -> NewJobReq {
+        NewJobReq {
+            url: url.into(),
+            kind: Some(JobKind::Video),
+            format: None,
+            select_files: None,
+            output_dir: Some(std::env::temp_dir().join("mdm_queue_test_out")),
+            cookies: None,
+            title: None,
+            paused: false,
+        }
+    }
+
+    async fn wait_state(q: &Queue, id: &str, want: JobState) -> Job {
+        for _ in 0..100 {
+            let job = q.get(id).unwrap().unwrap();
+            if job.state == want {
+                return job;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("job never became {want:?}: {:?}", q.get(id).unwrap());
+    }
+
+    #[tokio::test]
+    async fn hostile_requests_are_refused() {
+        let q = scripted("hostile");
+        assert!(q.add(req("--exec=calc.exe & rem :")).is_err());
+        assert!(q.add(req("file:///c:/windows/win.ini")).is_err());
+        let relative = NewJobReq { output_dir: Some("../up".into()), ..req("https://a.com/ok") };
+        assert!(q.add(relative).is_err());
+        assert!(q.list(None).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn paused_jobs_never_start_until_resumed() {
+        let q = scripted("later");
+        let job = q.add(NewJobReq { paused: true, ..req("https://a.com/ok") }).unwrap();
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert_eq!(q.get(&job.id).unwrap().unwrap().state, JobState::Paused);
+        q.resume(&job.id).await.unwrap();
+        wait_state(&q, &job.id, JobState::Done).await;
+    }
+
+    #[tokio::test]
+    async fn retryable_failures_are_requeued_with_backoff() {
+        let q = scripted("flaky");
+        let job = q.add(req("https://a.com/flaky")).unwrap();
+        for _ in 0..100 {
+            if q.get(&job.id).unwrap().unwrap().retries == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let job = q.get(&job.id).unwrap().unwrap();
+        assert_eq!((job.state, job.retries), (JobState::Queued, 1));
+        assert!(job.retry_at.unwrap() > now_millis() + 20_000);
+    }
+
+    #[tokio::test]
+    async fn shutdown_waits_for_runners_and_keeps_jobs_resumable() {
+        let q = scripted("shutdown");
+        let job = q.add(req("https://a.com/hang")).unwrap();
+        wait_state(&q, &job.id, JobState::Running).await;
+        let t = std::time::Instant::now();
+        q.shutdown().await;
+        assert!(t.elapsed() >= Duration::from_millis(80), "must wait for the runner");
+        assert!(t.elapsed() < Duration::from_secs(3));
+        assert_eq!(q.get(&job.id).unwrap().unwrap().state, JobState::Running);
+        assert_eq!(q.db().reset_stale_running().unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn idle_is_announced_once() {
+        let q = scripted("idle");
+        let mut rx = q.subscribe_events();
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let mut idle = 0;
+        while let Ok(ev) = rx.try_recv() {
+            idle += matches!(ev, Event::QueueIdle) as u32;
+        }
+        assert!(idle <= 1, "got {idle} idle events");
     }
 
     #[tokio::test]
@@ -703,8 +885,7 @@ mod tests {
             removed: removed_aria2.clone(),
         });
 
-        let mut cfg = Config::default();
-        cfg.max_concurrent = 0; // Keep queued
+        let cfg = Config { max_concurrent: 0, ..Config::default() }; // Keep queued
         let q = Queue::new_with_db(cfg, vec![e1, e2], db).unwrap();
 
         let job1 = q
@@ -716,6 +897,7 @@ mod tests {
                 output_dir: None,
                 cookies: None,
                 title: None,
+                paused: false,
             })
             .unwrap();
 
@@ -728,6 +910,7 @@ mod tests {
                 output_dir: None,
                 cookies: None,
                 title: None,
+                paused: false,
             })
             .unwrap();
 

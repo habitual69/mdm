@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>mDm — Media Download Manager</title>
 <meta name="description" content="mDm is a free, open-source download manager that combines yt-dlp and aria2 into one fast desktop app — 4K video, full playlists, torrents, and a floating speed widget. Linux, macOS & Windows.">
-<link rel="icon" href="https://raw.githubusercontent.com/habitual69/mdm/master/mdm-app/src-tauri/icons/icon.png">
+<link rel="icon" href="https://raw.githubusercontent.com/habitual69/mdm/master/mdm-app/icons/icon.png">
 <style>
   /* Theme tokens copied from the mDm app itself (crates/mdm-server/ui/styles.css) */
   :root {
@@ -131,7 +131,7 @@
 <nav>
   <div class="wrap">
     <a class="brand" href="./">
-      <img src="https://raw.githubusercontent.com/habitual69/mdm/master/mdm-app/src-tauri/icons/icon.png" alt="mDm icon">
+      <img src="https://raw.githubusercontent.com/habitual69/mdm/master/mdm-app/icons/icon.png" alt="mDm icon">
       mDm
     </a>
     <div class="spacer"></div>
@@ -144,11 +144,11 @@
 
 <div class="wrap">
   <header class="hero">
-    <div class="badge">v0.1.0-alpha.3 &middot; <b>Pre-release</b></div>
+    <div class="badge">v0.1.0 &middot; <b>Stable</b></div>
     <h1>mDm <span>&mdash; Media Download Manager</span></h1>
     <p class="lede">A free, open-source download manager that puts yt-dlp and aria2 into one fast desktop app &mdash; 4K video, full playlists with album art, torrents, and a floating speed widget.</p>
     <div class="cta-row">
-      <a class="btn" href="https://github.com/habitual69/mdm/releases/download/v0.1.0-alpha.3/mDm_Setup_0.1.0-alpha.3_x64.exe">Download for Windows</a>
+      <a class="btn" href="https://github.com/habitual69/mdm/releases/download/v0.1.0/mDm_Setup_0.1.0_x64.exe">Download for Windows</a>
       <a class="btn ghost" href="#download">All downloads</a>
     </div>
     <p class="fineprint">Free forever &middot; MIT licensed &middot; No ads, no accounts, no paywall</p>
@@ -156,30 +156,30 @@
 
   <section id="download">
     <h2>Download</h2>
-    <p class="section-sub">Pick your platform. Every build below is v0.1.0-alpha.3, straight from the GitHub release.</p>
+    <p class="section-sub">Pick your platform. Every build below is v0.1.0, straight from the GitHub release.</p>
     <div class="grid">
       <div class="card">
         <h3>Windows</h3>
         <p>Windows 10 / 11, x64. The installer bundles everything the app needs.</p>
-        <a class="dl primary" href="https://github.com/habitual69/mdm/releases/download/v0.1.0-alpha.3/mDm_Setup_0.1.0-alpha.3_x64.exe"><b>Installer (.exe)</b><span>Recommended &middot; 91 MB</span></a>
-        <a class="dl" href="https://github.com/habitual69/mdm/releases/download/v0.1.0-alpha.3/mDm_Portable_0.1.0-alpha.3_x64.zip"><b>Portable ZIP</b><span>No install, extract and run &middot; 118 MB</span></a>
-        <a class="dl" href="https://github.com/habitual69/mdm/releases/download/v0.1.0-alpha.3/mdm-cli-0.1.0-alpha.3-windows-x64.zip"><b>CLI only (.zip)</b><span>mdm.exe &middot; 5 MB</span></a>
+        <a class="dl primary" href="https://github.com/habitual69/mdm/releases/download/v0.1.0/mDm_Setup_0.1.0_x64.exe"><b>Installer (.exe)</b><span>Recommended</span></a>
+        <a class="dl" href="https://github.com/habitual69/mdm/releases/download/v0.1.0/mDm_Portable_0.1.0_x64.zip"><b>Portable ZIP</b><span>No install, extract and run</span></a>
+        <a class="dl" href="https://github.com/habitual69/mdm/releases/download/v0.1.0/mdm-cli-0.1.0-windows-x64.zip"><b>CLI only (.zip)</b><span>mdm.exe</span></a>
       </div>
       <div class="card">
         <h3>macOS</h3>
         <p>Apple Silicon (arm64), macOS 11+. Unsigned build &mdash; first launch: right-click the app, then Open.</p>
-        <a class="dl primary" href="https://github.com/habitual69/mdm/releases/download/v0.1.0-alpha.3/mDm.Media.Download.Manager_0.1.0-alpha.3_aarch64.dmg"><b>Disk image (.dmg)</b><span>Drag to Applications &middot; 7.4 MB</span></a>
-        <a class="dl" href="https://github.com/habitual69/mdm/releases/download/v0.1.0-alpha.3/mdm-cli-0.1.0-alpha.3-macos-aarch64.tar.gz"><b>CLI only (.tar.gz)</b><span>mdm binary &middot; 4.9 MB</span></a>
+        <a class="dl primary" href="https://github.com/habitual69/mdm/releases/download/v0.1.0/mDm_0.1.0_arm64.dmg"><b>Disk image (.dmg)</b><span>Drag to Applications</span></a>
+        <a class="dl" href="https://github.com/habitual69/mdm/releases/download/v0.1.0/mdm-cli-0.1.0-macos-aarch64.tar.gz"><b>CLI only (.tar.gz)</b><span>mdm binary</span></a>
       </div>
       <div class="card">
         <h3>Linux</h3>
         <p>Ubuntu / Debian / Mint / Pop!_OS and friends, x86_64.</p>
-        <a class="dl primary" href="https://github.com/habitual69/mdm/releases/download/v0.1.0-alpha.3/mDm.Media.Download.Manager_0.1.0-alpha.3_amd64.deb"><b>Debian package (.deb)</b><span>8 MB</span></a>
-        <a class="dl" href="https://github.com/habitual69/mdm/releases/download/v0.1.0-alpha.3/mDm.Media.Download.Manager_0.1.0-alpha.3_amd64.AppImage"><b>AppImage</b><span>Runs anywhere &middot; 82 MB</span></a>
-        <a class="dl" href="https://github.com/habitual69/mdm/releases/download/v0.1.0-alpha.3/mdm-0.1.0-alpha.3-linux-x86_64.tar.gz"><b>CLI only (.tar.gz)</b><span>mdm binary &middot; 5 MB</span></a>
+        <a class="dl primary" href="https://github.com/habitual69/mdm/releases/download/v0.1.0/mDm_0.1.0_amd64.deb"><b>Debian package (.deb)</b><span>Recommended</span></a>
+        <a class="dl" href="https://github.com/habitual69/mdm/releases/download/v0.1.0/mDm_0.1.0_amd64.AppImage"><b>AppImage</b><span>Runs anywhere</span></a>
+        <a class="dl" href="https://github.com/habitual69/mdm/releases/download/v0.1.0/mdm-0.1.0-linux-x86_64.tar.gz"><b>CLI only (.tar.gz)</b><span>mdm binary</span></a>
       </div>
     </div>
-    <p class="fineprint" style="margin-top:14px">Also on the release page: the <a href="https://github.com/habitual69/mdm/releases/download/v0.1.0-alpha.3/mdm-browser-extension.zip">Chromium browser extension</a> and <a href="https://github.com/habitual69/mdm/releases/download/v0.1.0-alpha.3/SHA256SUMS.txt">SHA256SUMS.txt</a> to verify your download. &middot; <a href="https://github.com/habitual69/mdm/releases">All releases</a></p>
+    <p class="fineprint" style="margin-top:14px">Also on the release page: the <a href="https://github.com/habitual69/mdm/releases/download/v0.1.0/mdm-browser-extension.zip">Chromium browser extension</a> and <a href="https://github.com/habitual69/mdm/releases/download/v0.1.0/SHA256SUMS.txt">SHA256SUMS.txt</a> to verify your download. &middot; <a href="https://github.com/habitual69/mdm/releases">All releases</a></p>
   </section>
 
   <section>
@@ -239,10 +239,10 @@
 
 <footer>
   <div class="wrap">
-    mDm v0.1.0-alpha.3 &middot; Free &amp; open source (MIT) &middot;
+    mDm v0.1.0 &middot; Free &amp; open source (MIT) &middot;
     <a href="https://github.com/habitual69/mdm">Source on GitHub</a> &middot;
     <a href="https://github.com/habitual69/mdm/issues">Report an issue</a><br>
-    Alpha software &mdash; things may break. If something does, tell me; that&rsquo;s the fastest way it gets better.
+    Something not working? Tell me; that&rsquo;s the fastest way it gets better.
   </div>
 </footer>
 

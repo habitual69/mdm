@@ -1,8 +1,9 @@
 //! Download + verify engine binaries into mdm's bin dir (no root needed).
 
+mod pinned;
 mod util;
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use mdm_core::{bin_path, Config, Error, Result};
 use serde::Serialize;
@@ -17,7 +18,7 @@ pub struct Installer {
 #[serde(tag = "action")]
 pub enum BinAction {
     AlreadyOk { version: String, path: String },
-    Installed { version: String, path: String, sha_ok: Option<bool> },
+    Installed { version: String, path: String },
     Skipped { reason: String },
     Failed { error: String },
 }
@@ -48,7 +49,7 @@ struct ReleaseAsset {
 
 enum InstallOutcome {
     AlreadyOk { path: PathBuf, version: String },
-    Installed { path: PathBuf, version: String, sha_ok: Option<bool> },
+    Installed { path: PathBuf, version: String },
 }
 
 const ENGINES: [&str; 3] = ["yt-dlp", "aria2c", "ffmpeg"];
@@ -76,8 +77,8 @@ impl Installer {
             return d.clone();
         }
         // If running in an installed application directory, prefer the application's bin dir if writable
-        if let Ok(exe) = std::env::current_exe() {
-            if let Some(parent) = exe.parent() {
+        if let Ok(exe) = std::env::current_exe()
+            && let Some(parent) = exe.parent() {
                 let candidate = if parent.file_name().and_then(|n| n.to_str()) == Some("bin") {
                     parent.to_path_buf()
                 } else {
@@ -87,7 +88,6 @@ impl Installer {
                     return candidate;
                 }
             }
-        }
         mdm_core::data_dir().join("bin")
     }
 
@@ -99,7 +99,8 @@ impl Installer {
             http: reqwest::Client::builder()
                 .user_agent("mdm-installer/0.1.0")
                 .connect_timeout(std::time::Duration::from_secs(15))
-                .timeout(std::time::Duration::from_secs(180))
+                // Per read, not in total: ffmpeg is large and lines are slow.
+                .read_timeout(std::time::Duration::from_secs(60))
                 .build()
                 .unwrap_or_default(),
         }
@@ -111,7 +112,7 @@ impl Installer {
             if bin_path(name, cfg).is_ok() {
                 continue;
             }
-            let status = self.install(name).await;
+            let status = self.install_with_cfg(name, cfg).await;
             info!("setup {name}: {:?}", status.action);
             if let BinAction::Failed { error } = &status.action {
                 warn!("setup {name} failed: {error}");
@@ -144,20 +145,16 @@ impl Installer {
         out
     }
 
-    /// Force-install or update one binary into the bin dir.
-    pub async fn install(&self, name: &str) -> BinStatus {
-        let cfg = Config::default();
-        self.install_with_cfg(name, &cfg).await
-    }
-
     /// Install or update one binary using settings from `cfg` (e.g. update channel).
     pub async fn install_with_cfg(&self, name: &str, cfg: &Config) -> BinStatus {
+        // One at a time: startup, the updater and the settings page may ask
+        // for the same binary at once.
+        static INSTALLING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        let _installing = INSTALLING.lock().await;
         let res = match name {
             "yt-dlp" => self.install_ytdlp(cfg).await,
-            "ffmpeg" => self.install_ffmpeg().await.map(|(path, version, sha_ok)| {
-                InstallOutcome::Installed { path, version, sha_ok }
-            }),
-            "aria2c" => self.install_aria2().await,
+            "ffmpeg" => self.install_pinned(name, pinned::ffmpeg()).await,
+            "aria2c" => self.install_pinned(name, pinned::aria2()).await,
             other => Err(Error::Engine(format!("unknown engine '{other}'"))),
         };
         let status_name = ENGINES.iter().find(|e| **e == name).copied().unwrap_or("?");
@@ -169,12 +166,11 @@ impl Installer {
                     version,
                 },
             },
-            Ok(InstallOutcome::Installed { path, version, sha_ok }) => BinStatus {
+            Ok(InstallOutcome::Installed { path, version }) => BinStatus {
                 name: status_name,
                 action: BinAction::Installed {
                     path: path.display().to_string(),
                     version,
-                    sha_ok,
                 },
             },
             Err(e) => BinStatus {
@@ -229,36 +225,29 @@ impl Installer {
         self.install_with_cfg("yt-dlp", cfg).await
     }
 
-    /// Download, sha-verify (when wanted), atomically swap into place.
-    async fn fetch_bin(
-        &self,
-        url: &str,
-        target: &Path,
-        expected_sha: Option<&str>,
-    ) -> Result<Option<bool>> {
-        let bytes = util::fetch_bytes(&self.http, url).await?;
-        let mut sha_ok: Option<bool> = None;
-        if let Some(expected) = expected_sha {
-            let actual = util::sha256_bytes(&bytes);
-            if !actual.eq_ignore_ascii_case(expected) {
-                return Err(Error::Engine(format!(
-                    "sha256 mismatch for {url}: expected {expected}, got {actual}"
-                )));
+    /// Download and verify. Nothing unverified is ever written to disk.
+    async fn fetch_verified(&self, urls: &[&str], sha256: &str) -> Result<Vec<u8>> {
+        let mut last = Error::Engine("no download location".into());
+        for url in urls {
+            match util::fetch_bytes(&self.http, url).await.and_then(|b| util::verify(b, sha256, url)) {
+                Ok(bytes) => return Ok(bytes),
+                Err(e) => {
+                    warn!("{e}");
+                    last = e;
+                }
             }
-            sha_ok = Some(true);
         }
-        util::atomic_write_bin(&bytes, target)?;
-        Ok(sha_ok)
+        Err(last)
     }
 
     // --- yt-dlp ------------------------------------------------------------
 
     async fn fetch_ytdlp_release(&self, repo: &str, asset_name: &str) -> Result<ReleaseAsset> {
         let api_url = format!("https://api.github.com/repos/{repo}/releases/latest");
-        if let Ok(rel) = self.http.get(&api_url).send().await {
-            if rel.status().is_success() {
-                if let Ok(v) = rel.json::<serde_json::Value>().await {
-                    if let Some(tag) = v.get("tag_name").and_then(|t| t.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(rel) = self.http.get(&api_url).send().await
+            && rel.status().is_success()
+                && let Ok(v) = rel.json::<serde_json::Value>().await
+                    && let Some(tag) = v.get("tag_name").and_then(|t| t.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
                         let mut asset_url = None;
                         let mut sums_url = None;
                         for a in v
@@ -287,9 +276,6 @@ impl Installer {
                             });
                         }
                     }
-                }
-            }
-        }
 
         // Fallback via standard GitHub /releases/latest redirect (avoids unauthenticated REST API rate limits).
         let web_url = format!("https://github.com/{repo}/releases/latest");
@@ -340,17 +326,15 @@ impl Installer {
             }
         }
 
-        let want: Option<String> = match release.sums_url {
-            Some(ref sums) => match util::fetch_text(&self.http, sums).await {
-                Ok(text) => util::sha_line(&text, asset_name),
-                Err(_) => None,
-            },
-            None => None,
-        };
-
-        let sha_ok = self
-            .fetch_bin(&release.asset_url, &target, want.as_deref())
-            .await?;
+        let sums_url = release
+            .sums_url
+            .ok_or_else(|| Error::Engine("yt-dlp release has no SHA2-256SUMS; not installing".into()))?;
+        let sums = util::fetch_text(&self.http, &sums_url).await?;
+        let want = util::sha_line(&sums, asset_name).ok_or_else(|| {
+            Error::Engine(format!("no checksum published for {asset_name}; not installing"))
+        })?;
+        let bytes = self.fetch_verified(&[&release.asset_url], &want).await?;
+        util::atomic_write_bin(&bytes, &target)?;
         let version = util::run_version(&target).await;
         if version.is_empty() {
             return Err(Error::Engine("yt-dlp run-check failed after install".into()));
@@ -358,212 +342,53 @@ impl Installer {
         Ok(InstallOutcome::Installed {
             path: target,
             version,
-            sha_ok,
         })
     }
 
-    // --- ffmpeg ------------------------------------------------------------
+    // --- aria2 / ffmpeg ------------------------------------------------------
 
-    async fn install_ffmpeg(&self) -> Result<(PathBuf, String, Option<bool>)> {
-        #[cfg(target_os = "windows")]
-        {
-            return self
-                .install_from_zip(
-                    "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip",
-                    "bin/ffmpeg.exe",
-                    "ffmpeg.exe",
-                )
-                .await;
-        }
-        #[cfg(target_os = "macos")]
-        {
-            return self
-                .install_from_zip(
-                    "https://evermeet.cx/ffmpeg/getrelease/zip",
-                    "ffmpeg",
-                    "ffmpeg",
-                )
-                .await;
-        }
-        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-        {
-            let archive_url =
-                "https://johnvansickle.com/ffmpeg/releases/ffmpeg-release-amd64-static.tar.xz";
-            let sha_url = format!("{archive_url}.sha256");
-
-            let bytes = util::fetch_bytes(&self.http, archive_url).await?;
-            let mut sha_ok: Option<bool> = None;
-            if let Ok(text) = util::fetch_text(&self.http, &sha_url).await
-                && let Some(exp) = text
-                    .lines()
-                    .next()
-                    .and_then(|l| l.split_whitespace().next())
-                    .filter(|s| s.len() == 64 && s.chars().all(|c| c.is_ascii_hexdigit()))
-            {
-                let actual = util::sha256_bytes(&bytes);
-                if !actual.eq_ignore_ascii_case(exp) {
-                    return Err(Error::Engine(format!(
-                        "ffmpeg sha256 mismatch: expected {exp}, got {actual}"
-                    )));
-                }
-                sha_ok = Some(true);
-            }
-
-            let tmp = std::env::temp_dir().join("mdm_ffmpeg.tar.xz");
-            std::fs::write(&tmp, &bytes)?;
-            let workdir = std::env::temp_dir().join("mdm_ffmpeg_extract");
-            let _ = std::fs::remove_dir_all(&workdir);
-            std::fs::create_dir_all(&workdir)?;
-            util::extract_tar(&tmp, &workdir)?;
-            let _ = std::fs::remove_file(&tmp);
-
-            for name in ["ffmpeg", "ffprobe"] {
-                let found = util::find_extracted(&workdir, name)
-                    .ok_or_else(|| Error::Engine(format!("{name} not found in archive")))?;
-                let target = self.bin_dir.join(name);
-                std::fs::rename(&found, &target).unwrap_or_else(|_| {
-                    let _ = std::fs::copy(&found, &target);
-                    let _ = std::fs::remove_file(&found);
-                });
-                util::chmod_x(&target)?;
-            }
-            let _ = std::fs::remove_dir_all(&workdir);
-            let target = self.bin_dir.join("ffmpeg");
+    async fn install_pinned(
+        &self,
+        name: &str,
+        release: Option<&'static pinned::Release>,
+    ) -> Result<InstallOutcome> {
+        let release = release.ok_or_else(|| {
+            Error::Engine(format!(
+                "no verified {name} build for this platform; install it with your package manager"
+            ))
+        })?;
+        let target = self.bin_dir.join(exe(name));
+        if target.is_file() {
             let version = util::run_version(&target).await;
-            Ok((target, version, sha_ok))
-        }
-    }
-
-    // --- aria2 -------------------------------------------------------------
-
-    async fn install_aria2(&self) -> Result<InstallOutcome> {
-        // Static official-style builds (no root); checksums unavailable, so
-        // executability is verified with `aria2c --version` afterwards.
-        //
-        // Linux: P3TERX/aria2-builder static builds (tar.gz). Windows/macOS:
-        // official aria2 releases.
-        let (api, suffix, is_zip): (&str, &str, bool) = if cfg!(target_os = "windows") {
-            (
-                "https://api.github.com/repos/aria2/aria2/releases/latest",
-                "win-64bit-build1.zip",
-                true,
-            )
-        } else if cfg!(target_os = "macos") {
-            (
-                "https://api.github.com/repos/aria2/aria2/releases/latest",
-                "osx",
-                false,
-            )
-        } else {
-            let arch = if cfg!(target_arch = "aarch64") {
-                "arm64"
-            } else {
-                "amd64"
-            };
-            (
-                "https://api.github.com/repos/P3TERX/aria2-builder/releases/latest",
-                &format!("-static-linux-{arch}.tar.gz"),
-                false,
-            )
-        };
-        let rel = self
-            .http
-            .get(api)
-            .send()
-            .await
-            .map_err(|e| Error::Engine(format!("github api: {e}")))?;
-        let v: serde_json::Value = rel
-            .json()
-            .await
-            .map_err(|e| Error::Engine(format!("release JSON: {e}")))?;
-
-        let bin_name = if cfg!(windows) { "aria2c.exe" } else { "aria2c" };
-        let target = self.bin_dir.join(bin_name);
-        if let Some(tag) = v.get("tag_name").and_then(|t| t.as_str()) {
-            let tag_ver = tag.strip_prefix("release-").unwrap_or(tag).trim();
-            if target.is_file() && !tag_ver.is_empty() {
-                let cur_ver = util::run_version(&target).await;
-                if !cur_ver.is_empty() && cur_ver.contains(tag_ver) {
-                    return Ok(InstallOutcome::AlreadyOk {
-                        path: target,
-                        version: cur_ver,
-                    });
-                }
+            if util::at_least(&version, release.version) {
+                return Ok(InstallOutcome::AlreadyOk { path: target, version });
             }
         }
 
-        let asset = v
-            .get("assets")
-            .and_then(|a| a.as_array())
-            .map(|a| a.as_slice())
-            .unwrap_or(&[])
-            .iter()
-            .find(|a| {
-                let n = a.get("name").and_then(|n| n.as_str()).unwrap_or("");
-                n.starts_with("aria2-") && n.ends_with(suffix)
-            })
-            .and_then(|a| a.get("browser_download_url").and_then(|u| u.as_str()))
-            .map(String::from)
-            .ok_or_else(|| Error::Engine(format!("aria2 static build ({suffix}) not found")))?;
-
-        let bytes = util::fetch_bytes(&self.http, &asset).await?;
-        let tmp = std::env::temp_dir().join(if is_zip {
-            "mdm_aria2.zip"
-        } else {
-            "mdm_aria2.tar.gz"
-        });
-        std::fs::write(&tmp, &bytes)?;
-
-        let workdir = std::env::temp_dir().join("mdm_aria2_extract");
-        let _ = std::fs::remove_dir_all(&workdir);
-        std::fs::create_dir_all(&workdir)?;
-        if is_zip {
-            util::extract_zip(&tmp, &workdir)?;
-        } else {
-            util::extract_tar(&tmp, &workdir)?;
+        let work = tempfile::tempdir()?;
+        for file in release.files {
+            let bytes = self.fetch_verified(file.urls, file.sha256).await?;
+            let (dir, provides) = (work.path().to_path_buf(), file.provides);
+            // Unpacking 100 MB takes seconds: keep it off the async threads.
+            tokio::task::spawn_blocking(move || util::unpack(&bytes, &dir, provides))
+                .await
+                .map_err(|e| Error::Engine(format!("unpack: {e}")))??;
+            for binary in provides {
+                let found = util::find_extracted(work.path(), &exe(binary))
+                    .ok_or_else(|| Error::Engine(format!("{binary} not found in archive")))?;
+                util::atomic_move_bin(&found, &self.bin_dir.join(exe(binary)))?;
+            }
         }
-        let found = util::find_extracted(&workdir, bin_name)
-            .ok_or_else(|| Error::Engine("aria2c binary not found".into()))?;
-        util::atomic_move_bin(&found, &target)?;
-        let _ = std::fs::remove_file(&tmp);
-        let _ = std::fs::remove_dir_all(&workdir);
         let version = util::run_version(&target).await;
         if version.is_empty() {
-            return Err(Error::Engine("aria2c run-check failed after install".into()));
+            return Err(Error::Engine(format!("{name} run-check failed after install")));
         }
-        Ok(InstallOutcome::Installed {
-            path: target,
-            version,
-            sha_ok: None,
-        })
+        Ok(InstallOutcome::Installed { path: target, version })
     }
+}
 
-    // --- shared zip path (windows/mac ffmpeg) ------------------------------
-
-    #[cfg(any(target_os = "windows", target_os = "macos"))]
-    async fn install_from_zip(
-        &self,
-        url: &str,
-        inner_match: &str,
-        target_name: &str,
-    ) -> Result<(PathBuf, String, Option<bool>)> {
-        let bytes = util::fetch_bytes(&self.http, url).await?;
-        let tmp = std::env::temp_dir().join("mdm_archive.zip");
-        std::fs::write(&tmp, &bytes)?;
-        let stage = std::env::temp_dir().join("mdm_inner_extract");
-        let _ = std::fs::remove_dir_all(&stage);
-        std::fs::create_dir_all(&stage)?;
-        util::extract_zip(&tmp, &stage)?;
-        let _ = std::fs::remove_file(&tmp);
-
-        let found = util::find_extracted(&stage, inner_match.split('/').next_back().unwrap_or(""))
-            .ok_or_else(|| Error::Engine(format!("{inner_match} not found in archive")))?;
-        let target = self.bin_dir.join(target_name);
-        util::atomic_move_bin(&found, &target)?;
-        let _ = std::fs::remove_dir_all(&stage);
-        let version = util::run_version(&target).await;
-        Ok((target, version, None))
-    }
+fn exe(name: &str) -> String {
+    format!("{name}{}", std::env::consts::EXE_SUFFIX)
 }
 
 #[cfg(test)]
@@ -604,5 +429,71 @@ mod tests {
         assert_eq!(std::fs::read(&target).unwrap(), b"v2-updated");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn downloads_that_do_not_match_are_refused() {
+        let good = util::sha256_bytes(b"data");
+        assert!(util::verify(b"data".to_vec(), &good.to_uppercase(), "u").is_ok());
+        assert!(util::verify(b"evil".to_vec(), &good, "u").is_err());
+        assert!(util::verify(b"data".to_vec(), "", "u").is_err());
+    }
+
+    #[test]
+    fn checksum_lookup_needs_the_exact_file() {
+        let h = "a".repeat(64);
+        let sums = format!("junk\n\n{h}  yt-dlp_linux_aarch64\n{h} *yt-dlp.exe\nshort  yt-dlp_linux\n");
+        assert_eq!(util::sha_line(&sums, "yt-dlp.exe"), Some(h));
+        assert_eq!(util::sha_line(&sums, "yt-dlp_linux"), None);
+    }
+
+    #[test]
+    fn an_update_never_downgrades() {
+        assert!(util::at_least("ffmpeg version 9.1-essentials_build-www.gyan.dev", "9.1"));
+        assert!(util::at_least("ffmpeg version n10.0.1", "9.1"));
+        assert!(util::at_least("aria2 version 1.37.0", "1.37.0"));
+        assert!(!util::at_least("ffmpeg version 9.0.2-essentials", "9.1"));
+        assert!(!util::at_least("", "9.1"));
+        assert!(!util::at_least("ffmpeg version N-1234-gabcdef", "9.1"));
+    }
+
+    #[test]
+    fn pinned_hashes_are_well_formed() {
+        for release in pinned::ALL {
+            for f in release.files {
+                assert!(f.sha256.len() == 64 && f.sha256.chars().all(|c| c.is_ascii_hexdigit()));
+                assert!(!f.urls.is_empty() && f.urls.iter().all(|u| u.starts_with("https://")));
+            }
+        }
+    }
+
+    #[test]
+    fn unpacks_zip_and_gz() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        gz.write_all(b"tool").unwrap();
+        util::unpack(&gz.finish().unwrap(), dir.path(), &["mytool"]).unwrap();
+        let found = util::find_extracted(dir.path(), &exe("mytool")).unwrap();
+        assert_eq!(std::fs::read(found).unwrap(), b"tool");
+
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        zip.start_file("a/bin/other", zip::write::SimpleFileOptions::default()).unwrap();
+        zip.write_all(b"zipped").unwrap();
+        util::unpack(&zip.finish().unwrap().into_inner(), dir.path(), &["other"]).unwrap();
+        assert!(util::find_extracted(dir.path(), "other").is_some());
+        assert!(util::unpack(b"neither", dir.path(), &["x"]).is_err());
+    }
+
+    /// Really downloads every pin: `cargo test -p mdm-bins -- --ignored`.
+    #[tokio::test]
+    #[ignore = "downloads several hundred MB"]
+    async fn pinned_downloads_match_their_hashes() {
+        let installer = Installer::new(&Config { bin_dir: Some(std::env::temp_dir()), ..Config::default() });
+        for f in pinned::ALL.iter().flat_map(|r| r.files) {
+            for url in f.urls {
+                installer.fetch_verified(&[url], f.sha256).await.unwrap();
+            }
+        }
     }
 }

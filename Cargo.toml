@@ -7,11 +7,11 @@ members = [
     "crates/mdm-bins",
     "crates/mdm-server",
     "crates/mdm-cli",
-    "mdm-app/src-tauri",
+    "mdm-app",
 ]
 
 [workspace.package]
-version = "0.1.0-alpha.4"
+version = "0.1.0"
 edition = "2024"
 
 [workspace.dependencies]
@@ -39,7 +39,7 @@ thiserror = "2"
 anyhow = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-rusqlite = { version = "0.37", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
 uuid = { version = "1", features = ["v4"] }
 chrono = { version = "0.4", features = ["serde"] }
 dirs = "6"
@@ -53,12 +53,10 @@ base64 = "0.22"
 clap = { version = "4", features = ["derive"] }
 futures-util = "0.3"
 sha2 = "0.10"
-tar = "0.4"
-xz2 = { version = "0.1", features = ["static"] }
-bzip2-rs = "0.1"
 flate2 = "1"
-zip = { version = "2", default-features = false, features = ["deflate"] }
+zip = { version = "9.10", default-features = false, features = ["deflate"] }
 rust-embed = "8"
+tempfile = "3"
 
 [profile.release]
 lto = "thin"

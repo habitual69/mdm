@@ -95,14 +95,13 @@ pub fn extract_extension(text: &str) -> Option<String> {
     }
     // Check if filename parameter exists in query string
     for part in lower.split(['?', '&', ';']) {
-        if let Some((_, val)) = part.split_once('=') {
-            if let Some(idx) = val.rfind('.') {
+        if let Some((_, val)) = part.split_once('=')
+            && let Some(idx) = val.rfind('.') {
                 let ext = &val[idx + 1..];
                 if !ext.is_empty() && ext.len() <= 10 && ext.chars().all(|c| c.is_alphanumeric()) {
                     return Some(ext.to_string());
                 }
             }
-        }
     }
     None
 }
