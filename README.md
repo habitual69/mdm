@@ -74,12 +74,27 @@ mDm operates as a standalone native desktop app (built with egui, no web view), 
   - **aria2**: High-throughput multi-connection engine for direct files (HTTP/HTTPS/FTP), BitTorrent (`.torrent`), and Magnet URIs.
   - **Smart Acceleration & Fallback**: Offload stream chunks from yt-dlp to aria2 for up to 16 parallel connections, with automatic fallback to native yt-dlp downloader on network retry.
 
+- **Window for Each Download**: Shows progress, speed, time left and the parts of the file with their connections. Set a speed limit for this download alone, or choose what happens when it is finished: open the file, show its folder, close mDm or turn off the computer. Hide the window in the tray and open it again from the tray menu or the list. Playlists open no windows; turn them off for all downloads in **Settings › General**.
+
+- **Temporary Folder**: Unfinished files stay in a folder of their own and move to their place when they are complete. Removing a download also removes its half-finished file. Torrents that keep seeding are written to their place at once.
+
+- **Queue Order**: Drag a waiting download to another place, or choose *Download next*.
+
+- **Duplicate Warning**: mDm tells you when you already have a file and lets you open it or download a second copy.
+
+- **Updates**: mDm looks for a new version once a day and shows what is new. It installs only after your click. The Windows installer, the portable ZIP and the AppImage are updated in place; other packages get a link to the download page. The check asks GitHub and sends nothing about you; turn it off in **Settings › General** or with `check_updates = false`.
+
 - **Desktop Floating Speed Widgets**:
   - Frameless, always-on-top, draggable mini-widgets displaying live download/upload speeds and progress.
-  - Three switchable styles:
+  - Eight switchable styles:
     - **Pill**: Ultra-sleek capsule (`[ ● ↓ 0 B/s ↑ 0 B/s | ———— 0% ✕ ]`).
     - **Card**: Compact dashboard card with title, speed graph, and active count.
     - **Minimalistic**: Clean, distraction-free speed badge.
+    - **Graph**: Slim strip with the speed beside its curve of the last minute.
+    - **Dashboard**: Large card with the speed, curve, active count and progress.
+    - **Ring**: Round, with the progress running around the speed.
+    - **Gauge**: Dial that measures the speed against the best of the last minute.
+    - **Tower**: Narrow and upright, for the edge of the screen.
   - Double-click to restore main window; zero compositor shadow/ghosting artifacts.
 
 - **Companion Browser Extension (Chromium)**:
@@ -105,10 +120,11 @@ mDm operates as a standalone native desktop app (built with egui, no web view), 
   - Automatically routes completed files into organized subfolders:
     - `Videos/` (`.mp4`, `.mkv`, `.webm`, `.avi`, etc.)
     - `Audios/` (`.mp3`, `.flac`, `.m4a`, `.opus`, etc.)
-    - `Compress/` (`.zip`, `.rar`, `.7z`, `.tar`, `.gz`, etc.)
-    - `Document/` (`.pdf`, `.doc`, `.docx`, `.xls`, `.md`, `.html`, etc.)
-    - `Torrents/` (`.torrent`)
-    - `Miscellaneous/` (other file formats)
+    - `Compress/` (archives, packages and disk images: `.zip`, `.rar`, `.7z`, `.tar`, `.gz`, `.iso`, etc.)
+    - `Documents/` (`.pdf`, `.doc`, `.docx`, `.xls`, `.md`, `.html`, etc.)
+    - `Torrents/` (torrents and magnet links)
+    - `Miscellaneous/` (everything else, such as `.exe` installers)
+  - Files whose name only the server knows are sorted when they are finished.
 
 - **System Tray & Live Speed Indicator**:
   - Native system tray icon on Ubuntu, Windows, and macOS.
@@ -236,6 +252,9 @@ mdm add "https://releases.ubuntu.com/24.04/ubuntu-24.04-desktop-amd64.iso"
 # Download a BitTorrent file or Magnet link
 mdm add "magnet:?xt=urn:btih:..."
 
+# Put a waiting download first (the ID is shown by `mdm ls`)
+mdm next <id>
+
 # List queue status and live progress (interactive watch mode)
 mdm ls --watch
 
@@ -248,7 +267,8 @@ mdm daemon
 | Command | Arguments / Flags | Description |
 | :--- | :--- | :--- |
 | `mdm setup` | `[--force] [--only <engine>]` | Verify and download required binaries into user space (`~/.local/share/mdm/bin` or `%APPDATA%\mdm\bin`). |
-| `mdm add <url...>` | `[-f, --format <fmt>] [-k, --kind <kind>] [-o, --out <dir>]` | Queue one or more URLs for download. Auto-detects video vs direct vs torrent. |
+| `mdm add <url...>` | `[-f, --format <fmt>] [-k, --kind <kind>] [-o, --out <dir>] [--again]` | Queue one or more URLs for download. Auto-detects video vs direct vs torrent. Skips what you already have, unless you add `--again`. |
+| `mdm next <id>` | — | Start this waiting download before all others. |
 | `mdm ls` | `[--watch]` | Display active and queued jobs. Use `--watch` for real-time console updates. |
 | `mdm daemon` | — | Run the HTTP REST and WebSocket daemon server on `127.0.0.1:5757` in foreground. |
 | `mdm --help` | — | Show help information and options. |
@@ -268,6 +288,7 @@ Settings can be edited directly or modified on-the-fly via the Settings tab in t
 ```toml
 # Storage & Queue
 output_dir = "~/Downloads/mdm"        # Default download directory
+# temp_dir = "D:/Temp"              # Unfinished files; without it "Temp" in output_dir
 max_concurrent = 4                  # Maximum concurrent downloads
 max_retries = 3                     # Retry attempts on network errors
 speed_limit = ""                    # Global bandwidth cap (e.g. "5M", "500K")
@@ -276,12 +297,14 @@ proxy = ""                          # HTTP / SOCKS5 proxy URL
 # Appearance & Desktop Widgets
 theme = "dark"                      # "dark" | "light" | "system"
 accent_color = "#e8934a"            # Primary accent color (Hex)
-widget_shape = "pill"               # "pill" | "card" | "minimalistic"
+widget_shape = "pill"               # pill, card, minimalistic, graph, dashboard, ring, gauge or tower
 
 # Desktop App
 autostart = false                   # Launch at login (Linux & Windows, starts in tray)
+progress_window = true              # A window for each new download
 notifications_enabled = true        # Native OS notifications on finish/failure
 notification_sound = true           # Chime for finished/failed downloads
+check_updates = true                # Ask GitHub once a day for a new version of mDm
 
 # aria2 Multi-Connection Tuning
 aria2_connections = 8               # Connections per server (1-16)
@@ -326,12 +349,14 @@ curl -H "Authorization: Bearer $(cat ~/.local/share/mdm/api.token)" http://127.0
 | `GET` | `/api/health` | Status and version (no token needed) |
 | `GET` | `/api/pair` | Token for browser extensions on this computer |
 | `GET` | `/api/jobs` | Retrieve all jobs (`?state=running`, `?limit=50&offset=100`) |
-| `POST` | `/api/jobs` | Submit a new download job (`{"url": "...", "kind": "video", "paused": false}`) |
-| `POST` | `/api/jobs/batch` | Submit several jobs; answers `added` and the `errors` of refused ones |
+| `POST` | `/api/jobs` | Submit a new download job (`{"url": "...", "kind": "video", "paused": false}`). With `"check_duplicate": true` it answers `409` and the known job in `duplicate` when you already have it; otherwise a second copy gets a name of its own |
+| `POST` | `/api/jobs/batch` | Submit several jobs; answers `added`, the `errors` of refused ones and in `duplicates` the numbers of those left out by `check_duplicate` |
+| `POST` | `/api/jobs/{id}/move` | Move a waiting download: `{"first": true}`, `{"before": "<id>"}`, or `{}` for the end |
 | `POST` | `/api/jobs/{id}/pause` | Pause an active download |
 | `POST` | `/api/jobs/{id}/resume` | Resume a paused download |
 | `DELETE` | `/api/jobs/{id}` | Cancel and remove a job from queue |
 | `POST` | `/api/playlist-info` | Extract metadata and item list for a playlist URL |
+| `GET` | `/api/app/update` | Newest version of mDm and its notes (`?refresh=true` asks GitHub again) |
 | `GET` | `/api/config` | Fetch current runtime configuration |
 | `PUT` | `/api/config` | Update configuration settings |
 | `GET` | `/api/events` | Real-time WebSocket event stream (`job_created`, `job_progress`, `job_completed`) |

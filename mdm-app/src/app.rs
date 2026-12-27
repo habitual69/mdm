@@ -3,11 +3,12 @@
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{
-    self, Align2, Area, Color32, CursorIcon, Event, Frame, Id, Key, KeyboardShortcut, Modifiers,
+    self, Align2, Area, Color32, CursorIcon, Event, Frame, IconData, Id, Key, KeyboardShortcut, Modifiers,
     Order, PointerButton, Pos2, Rect, ResizeDirection, Sense, Stroke, StrokeKind, Ui,
     ViewportCommand, WidgetInfo, Role, pos2, vec2,
 };
@@ -19,8 +20,10 @@ use crate::anim;
 use crate::backend::{Backend, Msg, Reply, TrayCmd};
 use crate::fmt::{self, Category};
 use crate::icons::{self, Icon};
+use crate::job_window;
 use crate::pages::{downloads, home, settings};
 use crate::playlist;
+use crate::{again, update};
 use crate::theme::{self, Pal, regular, semibold};
 use crate::thumbs::Thumbs;
 use crate::widgets::{self as w, Btn};
@@ -40,6 +43,7 @@ pub enum Page {
 }
 
 /// Transfer rates of the last minute, one value per second.
+#[derive(Clone)]
 pub struct Speed {
     pub down: VecDeque<f32>,
     pub up: VecDeque<f32>,
@@ -81,6 +85,10 @@ pub struct Totals {
 pub enum ToastAction {
     OpenFolder(String),
     Resume(String),
+    /// Show the new version.
+    Update,
+    /// Do not turn off the computer.
+    KeepOn,
 }
 
 pub struct Toast {
@@ -119,6 +127,11 @@ pub struct App {
     pub settings: settings::State,
     pub playlist: Option<playlist::State>,
     pub playlist_seq: u64,
+    pub again: Option<again::State>,
+    pub update: update::State,
+    pub windows: job_window::State,
+    /// Of all windows.
+    pub icon: Arc<IconData>,
     applied_look: Option<(String, Color32)>,
     /// What the window should do; carried out by the shell.
     pub visible: bool,
@@ -128,6 +141,8 @@ pub struct App {
     pub widget_rect: Option<Rect>,
     pub widget_plain: bool,
     pub quit: bool,
+    /// Turn off the computer, and quit.
+    pub turn_off: bool,
     pub autostart: Option<bool>,
     commands: Vec<ViewportCommand>,
     toggle_maximized: bool,
@@ -156,6 +171,10 @@ impl App {
             settings: settings::State::new(&cfg),
             playlist: None,
             playlist_seq: 0,
+            again: None,
+            update: update::State::default(),
+            windows: job_window::State::default(),
+            icon: Arc::default(),
             applied_look: None,
             visible: true,
             widget_open: false,
@@ -163,6 +182,7 @@ impl App {
             widget_rect: None,
             widget_plain: false,
             quit: false,
+            turn_off: false,
             autostart: None,
             commands: Vec::new(),
             toggle_maximized: false,
@@ -202,8 +222,11 @@ impl App {
         }
         self.refresh_config();
         self.totals = totals(&self.jobs);
+        self.check_for_updates(ctx);
         let now = Instant::now();
-        if now >= self.next_sample {
+        let second = now >= self.next_sample;
+        self.tick_windows(ctx, second);
+        if second {
             self.speed.push(self.totals.down, self.totals.up);
             // After a pause the graph goes on from now, without catching up.
             self.next_sample = (self.next_sample + Duration::from_secs(1)).max(now + Duration::from_millis(500));
@@ -231,6 +254,7 @@ impl App {
             Msg::Tray(TrayCmd::Open) => self.show(),
             Msg::Tray(TrayCmd::Toggle) if self.visible => self.hide(),
             Msg::Tray(TrayCmd::Toggle) => self.show(),
+            Msg::Tray(TrayCmd::Job(id)) => self.open_window(&id),
             Msg::Tray(TrayCmd::Widget) => self.widget_open = !self.widget_open,
             Msg::Tray(TrayCmd::Quit) | Msg::ServerStopped => self.quit = true,
             Msg::Api(reply, result) => self.on_reply(ctx, reply, result),
@@ -242,13 +266,17 @@ impl App {
                     self.home.output = Some(path);
                 }
             }
+            Msg::TempFolder(path) => self.settings.draft.temp_dir = path.to_string_lossy().into_owned(),
             Msg::TorrentFile(path) => self.open_torrent(path),
+            Msg::UpdateProgress(done, total) => self.on_update_progress(done, total),
+            Msg::UpdateReady(result) => self.on_update_ready(result),
             Msg::Picture(url, image) => self.thumbs.arrived(ctx, url, image),
         }
     }
 
     fn on_job(&mut self, job: Job) {
         let Some(old) = self.jobs.iter_mut().find(|j| j.id == job.id) else {
+            self.note_new_job(&job);
             self.jobs.insert(0, job);
             return;
         };
@@ -257,6 +285,9 @@ impl App {
             return;
         }
         let name = fmt::name(&job);
+        if job.state.is_terminal() {
+            self.after_download(&job);
+        }
         match job.state {
             JobState::Done => {
                 self.toast(true, "Download complete", name, Some(ToastAction::OpenFolder(job.id)), 6.5);
@@ -329,12 +360,26 @@ impl App {
                 }
             }
             (Reply::Say(_), Err(e)) => self.fail("That did not work", e),
-            (Reply::Added, Ok(_)) => self.show_new_downloads(),
-            (Reply::Added, Err(e)) => {
+            (Reply::Parts { id }, result) => {
+                self.on_parts(&id, result.ok().and_then(|v| serde_json::from_value(v).ok().flatten()));
+            }
+            (Reply::Update { asked }, result) => self.on_update_info(asked, result),
+            (Reply::Moved, Ok(_)) => {}
+            (Reply::Moved, Err(e)) => {
+                self.fail("The order was not changed", e);
+                self.backend.get("/api/jobs", Reply::Jobs);
+            }
+            (Reply::Jobs, result) => {
+                if let Some(jobs) = result.ok().and_then(|v| serde_json::from_value(v).ok()) {
+                    self.jobs = jobs;
+                }
+            }
+            (Reply::Added { request }, Ok(v)) => self.on_added(request, &v),
+            (Reply::Added { .. }, Err(e)) => {
                 self.home.busy = false;
                 self.fail("The download was not added", e);
             }
-            (Reply::Batch { total }, Ok(v)) => self.on_batch(total, &v),
+            (Reply::Batch { requests }, Ok(v)) => self.on_batch(&requests, &v),
             (Reply::Batch { .. }, Err(e)) => {
                 if let Some(p) = &mut self.playlist {
                     p.busy = false;
@@ -440,6 +485,9 @@ impl App {
             self.drawer(&ctx, below, drawer);
         }
         self.playlist_dialog(&ctx);
+        self.again_dialog(&ctx);
+        self.update_dialog(&ctx);
+        self.announce_update();
         self.confirm_dialog(&ctx);
         self.show_toasts(&ctx);
         self.drop_target(ui, content);
@@ -477,7 +525,7 @@ impl App {
             self.show_page(Page::Downloads);
             ctx.memory_mut(|m| m.request_focus(downloads::search_id()));
         }
-        if self.playlist.is_some() || self.downloads.confirm.is_some() {
+        if self.playlist.is_some() || self.downloads.confirm.is_some() || self.again.is_some() || self.update.open {
             return;
         }
         // Pasting a link works wherever nothing else takes the text.
@@ -600,7 +648,14 @@ impl App {
                 dot: self.widget_open.then_some(p.ok),
                 go: Go::Widget,
             }),
-            item(Icon::Info, "About", self.page == Page::About, Go::Page(Page::About)),
+            Line::Item(Nav {
+                icon: Icon::Info,
+                name: "About",
+                on: self.page == Page::About,
+                count: None,
+                dot: self.update.available().map(|_| p.accent),
+                go: Go::Page(Page::About),
+            }),
         ]);
 
         let mut y = rect.top() + 10.0;
@@ -718,6 +773,8 @@ impl App {
                                         let (icon, name) = match a {
                                             ToastAction::OpenFolder(_) => (Icon::Folder, "Show in folder"),
                                             ToastAction::Resume(_) => (Icon::Retry, "Try again"),
+                                            ToastAction::Update => (Icon::Spark, "What is new"),
+                                            ToastAction::KeepOn => (Icon::Power, "Keep it on"),
                                         };
                                         if Btn::secondary(name).icon(icon).height(28.0).show(ui).clicked() {
                                             acted = Some((t.id, a.clone()));
@@ -742,6 +799,8 @@ impl App {
             match action {
                 ToastAction::OpenFolder(id) => self.job_action(&id, "open-folder"),
                 ToastAction::Resume(id) => self.job_action(&id, "resume"),
+                ToastAction::Update => self.update.open = true,
+                ToastAction::KeepOn => self.keep_on(),
             }
         }
         if let Some(id) = closed {

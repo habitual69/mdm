@@ -36,6 +36,25 @@ pub fn config_path() -> PathBuf {
     data_dir().join("config.toml")
 }
 
+/// "500K", "5M" or "1G" in bytes per second.
+pub fn parse_speed(text: &str) -> Option<i64> {
+    let text = text.trim().to_ascii_uppercase();
+    let (number, unit) = match text.strip_suffix(['K', 'M', 'G']) {
+        Some(number) => (number, match text.as_bytes()[text.len() - 1] {
+            b'K' => 1 << 10,
+            b'M' => 1 << 20,
+            _ => 1 << 30,
+        }),
+        None => (text.as_str(), 1),
+    };
+    let digits = !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit());
+    number.parse::<i64>().ok().filter(|_| digits)?.checked_mul(unit)
+}
+
+/// The designs of the floating speed widget.
+pub const WIDGET_SHAPES: [&str; 8] =
+    ["pill", "card", "minimalistic", "graph", "dashboard", "ring", "gauge", "tower"];
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -43,6 +62,9 @@ pub struct Config {
     pub max_concurrent: u32,
     /// Default directory for finished files.
     pub output_dir: PathBuf,
+    /// Where unfinished files are. `None`: in "Temp" in `output_dir`, from where
+    /// they move to their place without being copied.
+    pub temp_dir: Option<PathBuf>,
     /// Extra directory to search for engine binaries (Phase 2: auto-download lands here).
     pub bin_dir: Option<PathBuf>,
     /// Minutes to keep seeding finished torrents (0 = stop immediately).
@@ -112,25 +134,35 @@ pub struct Config {
     pub ytdlp_embed_subs: bool,
     /// yt-dlp: automatically check and update yt-dlp in the background on startup.
     pub ytdlp_auto_update: bool,
+    /// Look for new versions of mDm at the start and once a day.
+    pub check_updates: bool,
     /// yt-dlp: release channel ("stable" | "nightly"). Default: "stable".
     pub ytdlp_update_channel: String,
     /// UI theme mode: "dark" | "light" | "system". Default: "dark".
     pub theme: String,
     /// UI accent color hex. Default: "#e8934a" (Amber Orange).
     pub accent_color: String,
-    /// Floating desktop widget style: "pill" | "card" | "minimalistic". Default: "pill".
+    /// Floating desktop widget style: one of `WIDGET_SHAPES`. Default: "pill".
     pub widget_shape: String,
     /// yt-dlp: extract cookies from an installed browser (chrome|brave|firefox|edge|chromium|opera|vivaldi|safari|"").
     pub ytdlp_cookies_from_browser: String,
     /// yt-dlp: skip TLS certificate checks. Only for networks that intercept
     /// TLS with a private CA; leave off otherwise. Config file only.
     pub ytdlp_no_check_certificates: bool,
+    /// Desktop app: a window of its own for each new download.
+    pub progress_window: bool,
     /// Desktop notifications enabled (system toast on download complete/failed).
     pub notifications_enabled: bool,
     /// Notification sound chime enabled.
     pub notification_sound: bool,
     /// Launch mDm automatically at login (Linux autostart entry / Windows Run key).
     pub autostart: bool,
+}
+
+impl Config {
+    pub fn temp_root(&self) -> PathBuf {
+        self.temp_dir.clone().unwrap_or_else(|| self.output_dir.join("Temp"))
+    }
 }
 
 impl Default for Config {
@@ -141,6 +173,7 @@ impl Default for Config {
         Config {
             max_concurrent: 3,
             output_dir,
+            temp_dir: None,
             bin_dir: None,
             seed_minutes: 5,
             api_addr: "127.0.0.1:5757".into(),
@@ -171,12 +204,14 @@ impl Default for Config {
             ytdlp_fragments: 4,
             ytdlp_embed_subs: false,
             ytdlp_auto_update: true,
+            check_updates: true,
             ytdlp_update_channel: "stable".into(),
             theme: "dark".into(),
             accent_color: "#e8934a".into(),
             widget_shape: "pill".into(),
             ytdlp_cookies_from_browser: String::new(),
             ytdlp_no_check_certificates: false,
+            progress_window: true,
             notifications_enabled: true,
             notification_sound: true,
             autostart: false,
@@ -253,6 +288,16 @@ mod tests {
         save_config_to(&cfg, &path).unwrap();
         assert_eq!(load_config_from(&path).unwrap().max_concurrent, 7);
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn speeds() {
+        assert_eq!(parse_speed(" 500k "), Some(512_000));
+        assert_eq!(parse_speed("5M"), Some(5 << 20));
+        assert_eq!(parse_speed("12"), Some(12));
+        for bad in ["", "K", "5MM", "-1K", "+5", "1.5M", "99999999999999G"] {
+            assert_eq!(parse_speed(bad), None, "{bad}");
+        }
     }
 
     #[test]

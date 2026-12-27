@@ -128,24 +128,25 @@ impl App {
         {
             let request = state.single.clone();
             self.playlist = None;
-            self.home.busy = true;
-            self.backend.post("/api/jobs", request, Reply::Added);
+            self.add_job(request);
             return;
         }
         state.picked = vec![true; info.as_ref().map_or(0, |i| i.entries.len())];
         state.info = Some(info);
     }
 
-    pub fn on_batch(&mut self, total: usize, v: &Value) {
+    pub fn on_batch(&mut self, requests: &[Value], v: &Value) {
+        let total = requests.len();
         self.playlist = None;
         let added = v["added"].as_u64().unwrap_or(0) as usize;
         let refused = v["errors"].as_array().and_then(|e| e.first()).and_then(Value::as_str).unwrap_or("");
         if added > 0 {
             self.show_new_downloads();
         }
-        if added < total {
+        let known = self.ask_about(requests, v);
+        if added + known < total {
             self.fail(&format!("{added} of {total} were added"), refused.to_string());
-        } else {
+        } else if added > 0 {
             self.say(&format!("{} added", fmt::count(added, "download", "downloads")), String::new());
         }
     }
@@ -279,7 +280,7 @@ impl App {
             let label = if total == 0 { "Download".to_string() } else { format!("Download {total}") };
             if Btn::primary(&label).icon(Icon::Download).enabled(total > 0).busy(state.busy).show(ui).clicked() {
                 state.busy = true;
-                self.backend.post("/api/jobs/batch", json!({ "jobs": state.jobs(info, &self.cfg) }), Reply::Batch { total });
+                self.add_jobs(state.jobs(info, &self.cfg));
             }
             *close |= Btn::secondary("Cancel").show(ui).clicked();
             if let Some(url) = &info.single_video_url {
@@ -290,8 +291,7 @@ impl App {
                     if let Some(dir) = state.single.get("output_dir") {
                         job["output_dir"] = dir.clone();
                     }
-                    self.home.busy = true;
-                    self.backend.post("/api/jobs", job, Reply::Added);
+                    self.add_job(job);
                 }
             }
         });

@@ -4,12 +4,14 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod again;
 mod anim;
 mod app;
 mod backend;
 mod floating;
 mod fmt;
 mod icons;
+mod job_window;
 mod pages;
 mod playlist;
 mod sound;
@@ -19,9 +21,10 @@ mod tests;
 mod theme;
 mod thumbs;
 mod tray;
+mod update;
 mod widgets;
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -59,6 +62,8 @@ struct Shell {
     app: App,
     tray: Option<Tray>,
     server: Server,
+    /// To be installed when everything has ended.
+    after: Arc<Mutex<Option<update::Prepared>>>,
     closing: bool,
     cloaked: bool,
 }
@@ -74,7 +79,7 @@ impl eframe::App for Shell {
             system::apply_autostart(on);
         }
         if let Some(tray) = &mut self.tray {
-            tray.update(&self.app.totals);
+            tray.update(&self.app.totals, &self.app.jobs);
         }
         // Closing the window only hides it; downloads go on in the tray.
         if ctx.input(|i| i.viewport().close_requested()) && !self.app.quit {
@@ -88,8 +93,13 @@ impl eframe::App for Shell {
         for cmd in self.app.take_commands() {
             ctx.send_viewport_cmd(cmd);
         }
+        if std::mem::take(&mut self.app.turn_off) {
+            self.app.quit = true;
+            system::turn_off();
+        }
         if self.app.quit && !std::mem::replace(&mut self.closing, true) {
             self.app.widget_open = false;
+            self.app.windows.wins.clear();
             ctx.send_viewport_cmd(ViewportCommand::Visible(false));
             ctx.send_viewport_cmd(ViewportCommand::Close);
         }
@@ -102,6 +112,7 @@ impl eframe::App for Shell {
             self.app.apply_look(ui.ctx());
         }
         self.app.floating(ui.ctx());
+        self.app.job_windows(ui.ctx());
         for cmd in self.app.take_commands() {
             ui.ctx().send_viewport_cmd(cmd);
         }
@@ -115,6 +126,7 @@ impl eframe::App for Shell {
     fn on_exit(&mut self) {
         self.tray = None;
         self.server.stop();
+        *self.after.lock().unwrap_or_else(|e| e.into_inner()) = self.app.update.prepared.take();
     }
 }
 
@@ -145,6 +157,7 @@ fn main() {
         .unwrap_or_else(|e| fail(&format!("Cannot create the access key: {e}")));
     // Keeps the login entry in step with the setting. It starts mDm with
     // --silent, so that only the tray icon appears.
+    update::clean_up();
     let silent = std::env::args().any(|arg| arg == "--silent");
     system::apply_autostart(cfg.autostart);
     // The queue starts its tasks right away, so it needs the runtime.
@@ -168,6 +181,8 @@ fn main() {
         wgpu_options: graphics(),
         ..Default::default()
     };
+    let after = Arc::new(Mutex::new(None));
+    let shell_after = after.clone();
     let result = eframe::run_native(
         app::TITLE,
         options,
@@ -194,17 +209,25 @@ fn main() {
             let tray = Tray::new(out).inspect_err(|e| tracing::warn!("no tray icon: {e}")).ok();
             let mut app = App::new(backend, inbox, cfg);
             app.remember_sidebar_in(mdm_core::data_dir().join("sidebar-closed"));
+            app.icon = window_icon();
+            app.update.seen_file = Some(mdm_core::data_dir().join("update-seen"));
             // Without a tray icon there would be no way to open the window.
             let cloaked = silent && tray.is_some();
             if cloaked {
                 system::cloak(cc, true);
                 app.hide();
             }
-            Ok(Box::new(Shell { app, tray, server: Server { rt, shutdown, task: Some(task) }, closing: false, cloaked }))
+            Ok(Box::new(Shell { app, tray, server: Server { rt, shutdown, task: Some(task) }, after: shell_after, closing: false, cloaked }))
         }),
     );
     if let Err(e) = result {
         fail(&format!("Cannot open the window: {e}"));
+    }
+    let update = after.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some(Err(e)) = update.map(update::Prepared::install) {
+        let text = format!("{e}\n\nmDm opens again as it was.");
+        rfd::MessageDialog::new().set_level(rfd::MessageLevel::Error).set_title("The update was not installed").set_description(text).show();
+        let _ = std::process::Command::new(system::launch_executable()).spawn();
     }
 }
 

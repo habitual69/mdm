@@ -241,7 +241,7 @@ impl Category {
             "Videos" => Category::Video,
             "Audios" => Category::Audio,
             "Compress" => Category::Compressed,
-            "Document" => Category::Documents,
+            "Documents" | "Document" => Category::Documents,
             "Torrents" => Category::Torrents,
             "Miscellaneous" => Category::Misc,
             _ => return None,

@@ -78,11 +78,11 @@ impl Ytdlp {
         let args = build_args(job, offload, &ctx.cfg, embed_thumbnail);
         debug!("yt-dlp args: {args:?}");
 
-        std::fs::create_dir_all(&job.output_dir).map_err(|e| {
-            JobError::Fatal(format!("cannot create {}: {e}", job.output_dir.display()))
+        std::fs::create_dir_all(job.work_dir()).map_err(|e| {
+            JobError::Fatal(format!("cannot create {}: {e}", job.work_dir().display()))
         })?;
         let mut child = runner::command(&bin, &ctx.cfg)
-            .current_dir(&job.output_dir)
+            .current_dir(job.work_dir())
             .args(&args)
             .spawn()
             .map_err(|e| JobError::Fatal(format!("spawn yt-dlp: {e}")))?;
@@ -193,7 +193,7 @@ fn done(path: Option<PathBuf>) -> JobDone {
         .as_ref()
         .and_then(|p| p.file_stem())
         .map(|s| s.to_string_lossy().into_owned());
-    JobDone { output_path: path, title }
+    JobDone { output_path: path, title, ..Default::default() }
 }
 
 fn is_media_file(p: &Path) -> bool {
@@ -202,13 +202,13 @@ fn is_media_file(p: &Path) -> bool {
         && p.metadata().is_ok_and(|m| m.is_file() && m.len() > 0)
 }
 
-/// Finished media of this job in its output directory: the name carries the
+/// Finished media of this job where yt-dlp has put it: the name carries the
 /// title or the video id from the URL.
 fn find_media(job: &Job) -> Option<PathBuf> {
     let title = job.title.as_deref().filter(|t| !t.is_empty());
     let ids: Vec<&str> =
         job.url.split(['/', '=', '?', '&']).skip(3).filter(|s| s.len() >= 6).collect();
-    std::fs::read_dir(&job.output_dir).ok()?.flatten().map(|e| e.path()).find(|p| {
+    std::fs::read_dir(job.work_dir()).ok()?.flatten().map(|e| e.path()).find(|p| {
         let stem = p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
         is_media_file(p)
             && (title.is_some_and(|t| stem.contains(t)) || ids.iter().any(|id| stem.contains(id)))
@@ -425,7 +425,7 @@ impl Engine for Ytdlp {
 }
 
 fn build_args(job: &Job, offload: bool, cfg: &Config, embed_thumbnail: bool) -> Vec<String> {
-    let out = job.output_dir.display().to_string();
+    let out = job.work_dir().display().to_string();
     let mut args = runner::common_args(&job.url, cfg);
     args.extend([
         "--newline".into(),
@@ -444,12 +444,20 @@ fn build_args(job: &Job, offload: bool, cfg: &Config, embed_thumbnail: bool) -> 
         "120".into(),
         "--windows-filenames".into(),
         "-o".into(),
-        "%(title).100B [%(id).30B].%(ext)s".into(),
+        // The number is in front of the id, which --trim-filenames may cut off.
+        match job.copy {
+            0 => "%(title).100B [%(id).30B].%(ext)s".into(),
+            n => format!("%(title).100B ({n}) [%(id).30B].%(ext)s"),
+        },
     ]);
 
-    // App-level speed cap (settings page).
-    if let Some(limit) = cfg.speed_limit.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        args.extend(["--limit-rate".into(), limit.to_string()]);
+    // The limit of this download, unless the one for all is lower.
+    let all = cfg.speed_limit.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let own = Some(job.speed_limit).filter(|n| *n > 0);
+    if let Some(own) = own.filter(|own| all.and_then(mdm_core::parse_speed).is_none_or(|all| *own < all)) {
+        args.extend(["--limit-rate".into(), own.to_string()]);
+    } else if let Some(all) = all {
+        args.extend(["--limit-rate".into(), all.to_string()]);
     }
 
     // Cookies the browser extension sent with this very job, else (opt-in)
@@ -484,7 +492,8 @@ fn build_args(job: &Job, offload: bool, cfg: &Config, embed_thumbnail: bool) -> 
             dl_args.push_str(&format!(" --disk-cache={}M", cfg.aria2_disk_cache.min(1024)));
         }
         dl_args.push_str(&format!(
-            " --min-split-size={}M --file-allocation={}",
+            // Its notes about the parts are shown in the window of the download.
+            " --auto-save-interval=2 --min-split-size={}M --file-allocation={}",
             cfg.aria2_min_split_size.clamp(1, 1024),
             cfg.aria2_file_allocation,
         ));

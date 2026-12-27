@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
@@ -82,69 +82,60 @@ impl JobKind {
     }
 }
 
-/// Helper to extract clean file extension from a URL or title string.
-pub fn extract_extension(text: &str) -> Option<String> {
-    let lower = text.to_ascii_lowercase();
-    let path = lower.split('?').next().unwrap_or(&lower);
-    let path = path.split('#').next().unwrap_or(path);
-    if let Some(idx) = path.rfind('.') {
-        let ext = &path[idx + 1..];
-        if !ext.is_empty() && ext.len() <= 10 && ext.chars().all(|c| c.is_alphanumeric()) {
-            return Some(ext.to_string());
-        }
-    }
-    // Check if filename parameter exists in query string
-    for part in lower.split(['?', '&', ';']) {
-        if let Some((_, val)) = part.split_once('=')
-            && let Some(idx) = val.rfind('.') {
-                let ext = &val[idx + 1..];
-                if !ext.is_empty() && ext.len() <= 10 && ext.chars().all(|c| c.is_alphanumeric()) {
-                    return Some(ext.to_string());
-                }
-            }
-    }
-    None
+/// The folders downloads are sorted into. "Document" is the name of
+/// "Documents" up to 0.1.0.
+const CATEGORY_FOLDERS: [&str; 7] =
+    ["Videos", "Audios", "Compress", "Documents", "Document", "Torrents", "Miscellaneous"];
+
+pub fn is_category_folder(name: &str) -> bool {
+    CATEGORY_FOLDERS.contains(&name)
 }
 
-/// Returns one of the organized folder categories matching IDM semantics:
-/// "Compress", "Document", "Videos", "Audios", "Torrents", or "Miscellaneous".
+/// The folder for a file with this name; `None` when the name does not tell.
+fn category_by_name(name: &str) -> Option<&'static str> {
+    let (_, ext) = name.trim().rsplit_once('.')?;
+    Some(match ext.to_ascii_lowercase().as_str() {
+        "torrent" => "Torrents",
+        // Archives, packages that are archives, and disk images
+        "zip" | "zipx" | "rar" | "7z" | "7zip" | "tar" | "gz" | "bz2" | "bz" | "xz" | "zst" | "lz" | "lz4"
+        | "lzma" | "lzo" | "br" | "z" | "tgz" | "tbz" | "tbz2" | "txz" | "tzst" | "cab" | "arj" | "lzh" | "lha"
+        | "ace" | "uue" | "cpio" | "ar" | "wim" | "jar" | "war" | "ear" | "apk" | "xapk" | "deb" | "rpm" | "pkg"
+        | "iso" | "img" | "dmg" | "vhd" | "vhdx" | "vdi" | "vmdk" => "Compress",
+        "pdf" | "doc" | "docx" | "docm" | "rtf" | "txt" | "md" | "markdown" | "csv" | "tsv" | "xls" | "xlsx"
+        | "xlsm" | "xlsb" | "ppt" | "pptx" | "pptm" | "pps" | "ppsx" | "odt" | "ods" | "odp" | "epub" | "mobi"
+        | "azw" | "azw3" | "djvu" | "ps" | "html" | "htm" | "xhtml" | "xml" | "json" | "yaml" | "yml" | "tex"
+        | "log" | "sql" | "srt" | "vtt" | "ass" => "Documents",
+        "mp3" | "flac" | "wav" | "ogg" | "oga" | "opus" | "m4a" | "m4b" | "aac" | "wma" | "alac" | "mid"
+        | "midi" | "aiff" | "aif" | "mka" | "ape" | "ac3" | "dts" | "amr" => "Audios",
+        "mp4" | "mkv" | "webm" | "avi" | "mov" | "m4v" | "ts" | "wmv" | "flv" | "mpg" | "mpeg" | "m2v"
+        | "3gp" | "3g2" | "ogv" | "vob" | "m2ts" | "mts" | "f4v" | "asf" | "rm" | "rmvb" | "divx" => "Videos",
+        _ => return None,
+    })
+}
+
+/// The folder for a new download: "Videos", "Audios", "Compress", "Documents",
+/// "Torrents" or "Miscellaneous". A page with a video may well end in `.php` or
+/// `.html`, so the link only counts for plain files.
 pub fn category_for_with_title(url: &str, title: Option<&str>, kind: JobKind) -> &'static str {
-    if kind == JobKind::Torrent || kind == JobKind::Magnet || url.starts_with("magnet:") {
-        return "Torrents";
+    match kind {
+        JobKind::Torrent | JobKind::Magnet => "Torrents",
+        JobKind::Video => "Videos",
+        JobKind::Audio => "Audios",
+        // The name may also be in the query: `/get.php?file=a.zip`.
+        JobKind::Direct => (title.into_iter().chain(url.split(['?', '&', '=', '#', ';'])))
+            .find_map(category_by_name)
+            .unwrap_or("Miscellaneous"),
     }
+}
 
-    let ext = title.and_then(extract_extension).or_else(|| extract_extension(url));
-
-    if let Some(ref ext) = ext {
-        match ext.as_str() {
-            "torrent" => "Torrents",
-            // Compress: Compressed archives, disk images, packages, installers
-            "zip" | "rar" | "7z" | "tar" | "gz" | "bz2" | "xz" | "zst" | "tgz" | "tbz2" | "txz"
-            | "iso" | "img" | "dmg" | "cab" | "vhd" | "vdi" | "vmdk" | "apk" | "deb" | "rpm"
-            | "exe" | "msi" | "appimage" | "bin" | "jar" | "war" | "ear" | "arj" | "lzh" | "ace"
-            | "uue" | "bz" | "lz" | "lzma" | "cpio" | "ar" | "wim" | "7zip" | "pkg" | "run" => "Compress",
-            // Document: doc, docx, pdf, txt, md, markdown, excel, presentation, subtitles, code/markup
-            "pdf" | "doc" | "docx" | "rtf" | "txt" | "md" | "markdown" | "csv" | "tsv" | "xls"
-            | "xlsx" | "xlsm" | "xlsb" | "ppt" | "pptx" | "pps" | "ppsx" | "odt" | "ods" | "odp"
-            | "epub" | "mobi" | "azw" | "azw3" | "html" | "htm" | "xhtml" | "xml" | "json"
-            | "yaml" | "yml" | "tex" | "log" | "sql" | "srt" | "vtt" | "ass" => "Document",
-            // Audios: audio formats
-            "mp3" | "flac" | "wav" | "ogg" | "oga" | "opus" | "m4a" | "aac" | "wma" | "alac"
-            | "mid" | "midi" | "aiff" | "aif" | "mka" | "ape" | "ac3" | "dts" | "amr" => "Audios",
-            // Videos: video formats
-            "mp4" | "mkv" | "webm" | "avi" | "mov" | "m4v" | "ts" | "wmv" | "flv" | "mpg"
-            | "mpeg" | "m2v" | "3gp" | "3g2" | "ogv" | "vob" | "m2ts" | "mts" | "f4v" | "asf"
-            | "rm" | "rmvb" | "divx" => "Videos",
-            // Any other extension -> Miscellaneous
-            _ => "Miscellaneous",
-        }
-    } else {
-        match kind {
-            JobKind::Audio => "Audios",
-            JobKind::Video => "Videos",
-            JobKind::Torrent | JobKind::Magnet => "Torrents",
-            JobKind::Direct => "Miscellaneous",
-        }
+/// The folder for a finished file, whose real name is known only now. `None`
+/// when it is fine where it is.
+pub fn category_of_finished(file_name: &str, kind: JobKind) -> Option<&'static str> {
+    match (kind, category_by_name(file_name)?) {
+        (JobKind::Torrent | JobKind::Magnet, _) => None,
+        // Sound without a picture also comes as .mp4 or .webm.
+        (JobKind::Audio, "Videos") => Some("Audios"),
+        (_, category) => Some(category),
     }
 }
 
@@ -237,6 +228,10 @@ pub struct Job {
     pub output_dir: PathBuf,
     #[serde(default)]
     pub output_path: Option<PathBuf>,
+    /// Folder of this job alone, until it is finished. `None` for jobs that
+    /// write to `output_dir` right away.
+    #[serde(default)]
+    pub temp_dir: Option<PathBuf>,
     pub format: String,
     /// Torrent file selection (1-based indices), when the user picked files.
     #[serde(default)]
@@ -260,6 +255,15 @@ pub struct Job {
     pub retries: i64,
     #[serde(default)]
     pub retry_at: Option<i64>,
+    /// Bytes per second that this download may use, 0 for all it can get.
+    #[serde(default)]
+    pub speed_limit: i64,
+    /// Place in the queue: the lowest one starts next.
+    #[serde(default)]
+    pub position: i64,
+    /// 2 for the second copy of a file that is downloaded again, 0 otherwise.
+    #[serde(default)]
+    pub copy: i64,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -277,6 +281,7 @@ impl Job {
             title: None,
             output_dir,
             output_path: None,
+            temp_dir: None,
             format,
             select_files: None,
             progress: 0.0,
@@ -289,9 +294,17 @@ impl Job {
             error: None,
             retries: 0,
             retry_at: None,
+            speed_limit: 0,
+            position: 0,
+            copy: 0,
             created_at: dt_from_millis(now),
             updated_at: dt_from_millis(now),
         }
+    }
+
+    /// Where the engine writes.
+    pub fn work_dir(&self) -> &Path {
+        self.temp_dir.as_deref().unwrap_or(&self.output_dir)
     }
 
     pub fn short_id(&self) -> &str {
@@ -317,6 +330,8 @@ pub struct JobPatch {
     /// When true, sets `error` to NULL (used on resume).
     pub clear_error: bool,
     pub output_path: Option<PathBuf>,
+    pub output_dir: Option<PathBuf>,
+    pub speed_limit: Option<i64>,
     /// Set retries to a specific value.
     pub retries: Option<i64>,
     /// Increment retries by 1 when set.
@@ -349,14 +364,30 @@ mod tests {
         assert_eq!(category_for("https://example.com/arch.zip", JobKind::Direct), "Compress");
         assert_eq!(category_for("https://example.com/movie.mp4", JobKind::Direct), "Videos");
         assert_eq!(category_for("https://example.com/song.mp3", JobKind::Direct), "Audios");
-        assert_eq!(category_for("https://example.com/doc.pdf", JobKind::Direct), "Document");
-        assert_eq!(category_for("https://example.com/notes.md", JobKind::Direct), "Document");
-        assert_eq!(category_for("https://example.com/sheet.xlsx", JobKind::Direct), "Document");
-        assert_eq!(category_for("https://example.com/index.html", JobKind::Direct), "Document");
+        assert_eq!(category_for("https://example.com/doc.pdf", JobKind::Direct), "Documents");
+        assert_eq!(category_for("https://example.com/notes.md", JobKind::Direct), "Documents");
+        assert_eq!(category_for("https://example.com/sheet.xlsx", JobKind::Direct), "Documents");
+        assert_eq!(category_for("https://example.com/index.html", JobKind::Direct), "Documents");
         assert_eq!(category_for("https://youtube.com/watch?v=123", JobKind::Video), "Videos");
         assert_eq!(category_for("https://example.com/unknown.xyz", JobKind::Direct), "Miscellaneous");
         assert_eq!(category_for("https://example.com/rawfile", JobKind::Direct), "Miscellaneous");
-        assert_eq!(category_for_with_title("https://example.com/get?id=42", Some("readme.md"), JobKind::Direct), "Document");
+        assert_eq!(category_for_with_title("https://example.com/get?id=42", Some("readme.md"), JobKind::Direct), "Documents");
+        // The page of a video says nothing about the file.
+        for page in ["https://e.com/view_video.php?viewkey=1", "https://e.com/watch/1.html", "https://e.com/a.b_c", "https://e.com"] {
+            assert_eq!(category_for(page, JobKind::Video), "Videos");
+            assert_eq!(category_for(page, JobKind::Audio), "Audios");
+        }
+        assert_eq!(category_for_with_title("https://e.com/v", Some("Episode v1.5"), JobKind::Video), "Videos");
+        assert_eq!(category_for_with_title("https://e.com/a.pdf", Some("Report v1.5"), JobKind::Direct), "Documents");
+        assert_eq!(category_for("https://e.com/get.php?id=4&file=A.ZIP", JobKind::Direct), "Compress");
+        assert_eq!(category_for("https://e.com/setup.exe", JobKind::Direct), "Miscellaneous");
+        assert!(is_category_folder(category_for("https://e.com/setup.exe", JobKind::Direct)));
+
+        assert_eq!(category_of_finished("report.PDF", JobKind::Direct), Some("Documents"));
+        assert_eq!(category_of_finished("song.mp3", JobKind::Video), Some("Audios"));
+        assert_eq!(category_of_finished("song.webm", JobKind::Audio), Some("Audios"));
+        assert_eq!(category_of_finished("no ending", JobKind::Direct), None);
+        assert_eq!(category_of_finished("film.mkv", JobKind::Magnet), None);
     }
 
     #[test]

@@ -7,6 +7,8 @@ use crate::model::Job;
 pub enum Event {
     JobUpdated { job: Box<Job> },
     JobRemoved { id: String },
+    /// Many jobs may have a new place: read the list again.
+    QueueReordered,
     QueueIdle,
 }
 

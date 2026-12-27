@@ -256,7 +256,7 @@
                 <input id="out-dir-input" class="hidden" type="text" spellcheck="false">
                 <button type="button" id="out-dir-save" class="mini-btn hidden">Save</button>
               </div>
-              <div class="out-cats-note">Organized by folder: <span>Compress</span> · <span>Videos</span> · <span>Audios</span> · <span>Document</span> · <span>Torrents</span> · <span>Miscellaneous</span></div>
+              <div class="out-cats-note">Organized by folder: <span>Compress</span> · <span>Videos</span> · <span>Audios</span> · <span>Documents</span> · <span>Torrents</span> · <span>Miscellaneous</span></div>
 
               <details class="advance adv-2">
                 <summary>Advanced</summary>
@@ -480,7 +480,7 @@
             <div class="appearance-section">
               <div class="app-sec-head">
                 <span class="app-sec-title">Floating Widget Shape &amp; Live Preview</span>
-                <span class="field-note">Desktop speed widget style: pill capsule, rectangular card, or minimal badge</span>
+                <span class="field-note">Design of the desktop speed widget</span>
               </div>
               <div class="widget-shape-row" id="widget-shape-chips">
                 <button type="button" class="shape-chip on" data-shape="pill">
@@ -494,6 +494,26 @@
                 <button type="button" class="shape-chip" data-shape="minimalistic">
                   <svg viewBox="0 0 24 24"><rect x="4" y="9" width="16" height="6" rx="3" fill="none" stroke="currentColor" stroke-width="2"/></svg>
                   <span>Minimalistic</span>
+                </button>
+                <button type="button" class="shape-chip" data-shape="graph">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="2" y="7" width="20" height="10" rx="3"/><path d="M6 14l4-3 3 2 5-3" stroke-width="1.5"/></svg>
+                  <span>Graph</span>
+                </button>
+                <button type="button" class="shape-chip" data-shape="dashboard">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M7 9h5M7 16h10" stroke-width="1.6"/></svg>
+                  <span>Dashboard</span>
+                </button>
+                <button type="button" class="shape-chip" data-shape="ring">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="8.5"/></svg>
+                  <span>Ring</span>
+                </button>
+                <button type="button" class="shape-chip" data-shape="gauge">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 17a8 8 0 1 1 16 0M12 16l3-5"/></svg>
+                  <span>Gauge</span>
+                </button>
+                <button type="button" class="shape-chip" data-shape="tower">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="8" y="3" width="8" height="18" rx="3"/></svg>
+                  <span>Tower</span>
                 </button>
               </div>
 
@@ -543,6 +563,8 @@
                       </div>
                       <div class="pw-card-track"><i style="width: 68%;"></i></div>
                     </div>
+                    <!-- The other shapes: a picture from app.js -->
+                    <div class="pw-picture hidden"></div>
                     <!-- Shared Live Sparkline (Card only) -->
                     <canvas class="pw-spark hidden" id="pw-spark" width="280" height="38"></canvas>
                   </div>
@@ -564,6 +586,11 @@
               <span class="field-label">Output folder</span>
               <input id="set-output-dir" type="text" spellcheck="false" placeholder="~/Downloads/mdm">
               <small class="field-note">Finished links and torrents land here. Applies to new downloads.</small>
+            </label>
+            <label class="field wide">
+              <span class="field-label">Temporary folder</span>
+              <input id="set-temp-dir" type="text" spellcheck="false" placeholder="Temp, in the output folder">
+              <small class="field-note">Files stay here until they are complete. Leave it empty for the usual place.</small>
             </label>
 
             <div class="field-grid-2">
@@ -611,6 +638,14 @@
                   <small class="field-note">Play subtle audio alert for completed or failed items</small>
                 </div>
                 <input type="checkbox" id="set-notification-sound" class="toggle-input" checked>
+                <span class="toggle-slider"></span>
+              </label>
+              <label class="toggle-row">
+                <div class="toggle-meta">
+                  <span class="toggle-title">Look for new versions</span>
+                  <small class="field-note">Asks GitHub once a day. Nothing is installed without your click</small>
+                </div>
+                <input type="checkbox" id="set-check-updates" class="toggle-input" checked>
                 <span class="toggle-slider"></span>
               </label>
             </div>
@@ -1004,7 +1039,7 @@
               <div class="ext-folder-meta">
                 <div class="ext-folder-title-row">
                   <span class="ext-folder-title">Bundled Extension Package</span>
-                  <span class="ext-version-badge" id="ext-version-badge">v0.1.0 (Ready)</span>
+                  <span class="ext-version-badge" id="ext-version-badge">v0.2.0 (Ready)</span>
                 </div>
                 <span class="field-note">The unpacked extension is included directly with your mDm installation.</span>
               </div>
@@ -1113,7 +1148,8 @@
             <div class="about-title-row">
               <h1 class="about-title">mDm</h1>
               <span class="about-tag">Media Download Manager</span>
-              <span class="about-badge">v0.1.0</span>
+              <span class="about-badge" id="about-version"></span>
+              <button type="button" class="toast-btn" id="about-check">Check for updates</button>
             </div>
             <p class="about-lead">
               A high-performance, open-source download accelerator and stream extractor built with Rust, aria2 and yt-dlp.

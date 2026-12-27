@@ -33,6 +33,8 @@ impl App {
                 w::text_at(ui, pos2(x, r.top() + 53.0), "Media Download Manager", regular(14.0), p.muted, width - 92.0);
                 ui.add_space(4.0);
 
+                self.update_card(ui);
+
                 w::card(ui, |ui| {
                     w::label(
                         ui,

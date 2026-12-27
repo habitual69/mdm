@@ -37,7 +37,7 @@ function getColorName(hex) {
 function getJobCategory(job) {
   const dir = (job.output_dir || "").toLowerCase();
   if (dir.endsWith("/compress") || dir.endsWith("\\compress")) return "compress";
-  if (dir.endsWith("/document") || dir.endsWith("\\document")) return "document";
+  if (/[\\/]documents?$/.test(dir)) return "document";
   if (dir.endsWith("/videos") || dir.endsWith("\\videos")) return "video";
   if (dir.endsWith("/audios") || dir.endsWith("\\audios")) return "audio";
   if (dir.endsWith("/torrents") || dir.endsWith("\\torrents")) return "torrents";
@@ -50,7 +50,7 @@ function getJobCategory(job) {
   if (job.kind === "torrent" || job.kind === "magnet" || ext === "torrent") return "torrents";
   if (job.kind === "audio" || ["mp3", "flac", "wav", "ogg", "opus", "m4a", "aac", "wma", "alac", "mid"].includes(ext)) return "audio";
   if (job.kind === "video" || ["mp4", "mkv", "webm", "avi", "mov", "m4v", "ts", "wmv", "flv", "3gp"].includes(ext)) return "video";
-  if (["zip", "rar", "7z", "tar", "gz", "bz2", "xz", "iso", "img", "dmg", "apk", "deb", "rpm", "exe", "msi", "appimage", "bin"].includes(ext)) return "compress";
+  if (["zip", "rar", "7z", "tar", "gz", "bz2", "xz", "iso", "img", "dmg", "apk", "deb", "rpm"].includes(ext)) return "compress";
   if (["pdf", "doc", "docx", "txt", "md", "markdown", "xls", "xlsx", "csv", "ppt", "pptx", "html", "htm", "xml", "json", "epub"].includes(ext)) return "document";
   return "misc";
 }
@@ -83,6 +83,7 @@ const KIND_ICONS = {
 };
 
 const ACT_ICONS = {
+  next: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 4.5h14M12 20V8.5m-5 5 5-5 5 5"/></svg>',
   pause: '<svg viewBox="0 0 24 24"><path d="M9 5.5v13M15 5.5v13" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>',
   resume: '<svg viewBox="0 0 24 24"><path d="M8 5.5v13l10-6.5z" fill="currentColor"/></svg>',
   rm: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M4.5 6.5h15M9.5 4h5M6.5 6.5l1 13h9l1-13M10 10.5v5.5M14 10.5v5.5"/></svg>',
@@ -293,7 +294,14 @@ function basename(path) {
 }
 
 function displayName(job) {
-  return job.title || (job.output_path ? basename(job.output_path) : "Untitled");
+  if (job.title || job.output_path) return job.title || basename(job.output_path);
+  // It waits: only the link is known.
+  let name = "";
+  try {
+    const url = new URL(job.url);
+    name = url.searchParams.get("dn") || decodeURIComponent(url.pathname.split("/").pop());
+  } catch (_) {}
+  return name || safeHost(job.url) || "Untitled";
 }
 
 function safeHost(url) {
@@ -602,13 +610,14 @@ function buildCard(job) {
 
 function setAction(refs, job) {
   refs.acts.replaceChildren();
-  const act = (html, cls, method, path, okMsg, title) => {
+  const act = (html, cls, method, path, okMsg, title, body) => {
     const b = mk("button", `icon-btn${cls ? ` ${cls}` : ""}`);
     if (title) b.title = title;
     b.appendChild(icon(html));
     b.addEventListener("click", async () => {
       try {
-        const res = await api(path, { method });
+        const json = body && { headers: { "content-type": "application/json" }, body: JSON.stringify(body) };
+        const res = await api(path, { method, ...json });
         if (res.ok) {
           if (okMsg) notice(okMsg);
         } else {
@@ -620,6 +629,9 @@ function setAction(refs, job) {
     });
     refs.acts.appendChild(b);
   };
+  if (job.state === "queued") {
+    act(ACT_ICONS.next, "", "POST", `/api/jobs/${job.id}/move`, "This one is next", "Download next", { first: true });
+  }
   if (job.state === "queued" || job.state === "running") {
     act(ACT_ICONS.pause, "", "POST", `/api/jobs/${job.id}/pause`, "Paused", "Pause download");
   } else if (job.state === "paused") {
@@ -748,7 +760,10 @@ function renderCard(job) {
   const g = groupOf(job.state);
   if (c.el.dataset.g !== g) {
     c.el.dataset.g = g;
-    groupBucket(g).appendChild(c.el);
+    c.el.dataset.position = job.position;
+    // The next one to start is on top. A new order comes as a new snapshot.
+    const after = g === "queued" && [...groupBucket(g).children].find((el) => Number(el.dataset.position) > job.position);
+    groupBucket(g).insertBefore(c.el, after || null);
   }
 }
 
@@ -1458,16 +1473,17 @@ $("pl-btn-download").addEventListener("click", async () => {
     const res = await api("/api/jobs/batch", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ jobs }),
+      body: JSON.stringify({ jobs: jobs.map((j) => ({ ...j, check_duplicate: true })) }),
     });
     if (!res.ok) throw new Error((await res.text()) || `error ${res.status}`);
     const data = await res.json();
     const failed = data.errors || [];
     if (failed.length) {
       notice(`Added ${data.added} of ${jobs.length} videos. ${failed[0]}`, true);
-    } else {
+    } else if (data.added) {
       notice(`Added ${data.added} videos from playlist to queue!`);
     }
+    askAboutKnown((data.duplicates || []).map((i) => jobs[i]), jobs.length);
     closePlaylistModal();
     $("url").value = "";
     refreshPreview();
@@ -1479,6 +1495,45 @@ $("pl-btn-download").addEventListener("click", async () => {
     btn.textContent = `Download Selected (${jobs.length})`;
   }
 });
+
+/// Send jobs again, this time without the question.
+async function addCopies(path, body) {
+  try {
+    const res = await api(path, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+    if (!res.ok) throw new Error((await res.text()) || `error ${res.status}`);
+    notice("Added to queue");
+    go("#/downloads");
+  } catch (err) {
+    notice(`Not added: ${err}`, true);
+  }
+}
+
+function askAboutKnown(jobs, total) {
+  if (!jobs.length) return;
+  showToast({
+    type: "warn",
+    title: `You already have ${jobs.length} of ${total}`,
+    message: "They were left out.",
+    timeout: 0,
+    actions: [{ label: "Download again", onClick: () => addCopies("/api/jobs/batch", { jobs }) }],
+  });
+}
+
+function tellAboutKnown(request, known) {
+  const done = known.state === "done";
+  showToast({
+    type: "warn",
+    title: done ? "You already have this file" : "This is already in your downloads",
+    message: done ? known.output_path || displayName(known) : displayName(known),
+    timeout: done ? 0 : 8000,
+    actions: done
+      ? [
+          { label: "Show in folder", onClick: () => api(`/api/jobs/${known.id}/open-folder`, { method: "POST" }) },
+          { label: "Download again", onClick: () => addCopies("/api/jobs", request) },
+        ]
+      : [{ label: "Show it", onClick: () => go("#/downloads") }],
+  });
+}
 
 async function submitSingleJob(urlOverride) {
   const url = (urlOverride || $("url").value).trim();
@@ -1503,9 +1558,11 @@ async function submitSingleJob(urlOverride) {
     const res = await api("/api/jobs", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify(body),
+      body: JSON.stringify({ ...body, check_duplicate: true }),
     });
-    if (res.ok) {
+    if (res.status === 409) {
+      tellAboutKnown(body, (await res.json()).duplicate);
+    } else if (res.ok) {
       notice("Added to queue");
       $("url").value = "";
       refreshPreview();
@@ -1543,6 +1600,7 @@ async function loadSettings() {
     settingsLoaded = true;
     cfgCache = cfg;
     $("set-output-dir").value = cfg.output_dir || "";
+    $("set-temp-dir").value = cfg.temp_dir || "";
     $("set-max-concurrent").value = cfg.max_concurrent;
     $("set-max-retries").value = cfg.max_retries;
     $("set-seed-minutes").value = cfg.seed_minutes;
@@ -1581,6 +1639,7 @@ async function loadSettings() {
     if ($("set-notifications-enabled")) {
       $("set-notifications-enabled").checked = cfg.notifications_enabled !== false;
     }
+    $("set-check-updates").checked = cfg.check_updates !== false;
     if ($("set-autostart")) {
       $("set-autostart").checked = !!cfg.autostart;
     }
@@ -1614,6 +1673,7 @@ $("settings-form").addEventListener("submit", async (e) => {
   }
   const body = {
     output_dir: $("set-output-dir").value.trim(),
+    temp_dir: $("set-temp-dir").value.trim() || null,
     max_concurrent: Number($("set-max-concurrent").value) || undefined,
     max_retries: Number($("set-max-retries").value) || 0,
     seed_minutes: Number($("set-seed-minutes").value) || 0,
@@ -1650,6 +1710,7 @@ $("settings-form").addEventListener("submit", async (e) => {
     widget_shape: $("set-widget-shape")?.value || "pill",
     notifications_enabled: $("set-notifications-enabled") ? $("set-notifications-enabled").checked : true,
     notification_sound: $("set-notification-sound") ? $("set-notification-sound").checked : true,
+    check_updates: $("set-check-updates").checked,
     autostart: $("set-autostart") ? $("set-autostart").checked : false,
   };
   try {
@@ -1789,6 +1850,19 @@ function stopPreviewSpark() {
   }
 }
 
+// The desktop widget is dark in every theme, so these are too.
+const widgetPicture = (w, h, r, body) =>
+  `<svg width="${w}" height="${h}" viewBox="0 0 ${w} ${h}" fill="#e8ebf0" font-size="12" font-weight="600"><rect x=".5" y=".5" width="${w - 1}" height="${h - 1}" rx="${r}" fill="#141820" stroke="#353a42"/>${body}</svg>`;
+const curvePicture = (x, y, w, h) =>
+  `<svg x="${x}" y="${y}" width="${w}" height="${h}" viewBox="0 0 100 40" preserveAspectRatio="none"><path d="M0 26C12 8 20 6 30 18S48 34 60 20 78 4 100 14V40H0z" fill="var(--accent)" opacity=".22"/><path d="M0 26C12 8 20 6 30 18S48 34 60 20 78 4 100 14" fill="none" stroke="var(--accent)" stroke-width="1.6" vector-effect="non-scaling-stroke"/></svg>`;
+const WIDGET_PICTURES = {
+  graph: widgetPicture(250, 52, 14, `<text x="14" y="22" font-size="14"><tspan fill="var(--accent)">↓</tspan> 14.8 MB/s</text><text x="14" y="40" fill="#8b93a1"><tspan fill="var(--ok)">↑</tspan> 820 KB/s</text>${curvePicture(116, 9, 80, 34)}<text x="236" y="30" text-anchor="end">68%</text>`),
+  dashboard: widgetPicture(264, 148, 16, `<text x="16" y="25" font-size="13">mDm</text><text x="248" y="25" text-anchor="end" fill="#8b93a1">2 downloads · 68%</text><text x="16" y="61" font-size="24"><tspan fill="var(--accent)" font-size="14">↓</tspan> 14.8<tspan font-size="12" fill="#8b93a1"> MB/s</tspan></text><text x="248" y="61" text-anchor="end"><tspan fill="var(--ok)">↑</tspan> 820 KB/s</text>${curvePicture(16, 74, 232, 44)}<rect x="16" y="130" width="232" height="5" rx="2.5" fill="#2e333c"/><rect x="16" y="130" width="158" height="5" rx="2.5" fill="var(--accent)"/>`),
+  ring: widgetPicture(96, 96, 48, `<g fill="none" stroke-width="5"><circle cx="48" cy="48" r="40.5" stroke="#2e333c"/><circle cx="48" cy="48" r="40.5" stroke="var(--accent)" stroke-linecap="round" pathLength="100" stroke-dasharray="68 100" transform="rotate(-90 48 48)"/></g><g text-anchor="middle"><text x="48" y="33" font-size="11" fill="#8b93a1">68%</text><text x="48" y="54" font-size="19">14.8</text><text x="48" y="68" font-size="10.5" fill="#8b93a1"><tspan fill="var(--accent)">↓</tspan> MB/s</text></g>`),
+  gauge: widgetPicture(136, 98, 16, `<g fill="none" stroke-width="7" stroke-linecap="round"><path d="M20 64a48 48 0 0 1 96 0" stroke="#2e333c"/><path d="M20 64a48 48 0 0 1 96 0" stroke="var(--accent)" pathLength="100" stroke-dasharray="78 200"/></g><g text-anchor="middle"><text x="68" y="49" font-size="20">14.8</text><text x="68" y="64" font-size="10.5" fill="#8b93a1"><tspan fill="var(--accent)">↓</tspan> MB/s</text></g><g fill="#8b93a1"><text x="14" y="87">68%</text><text x="123" y="87" text-anchor="end"><tspan fill="var(--ok)">↑</tspan> 820 KB/s</text></g>`),
+  tower: widgetPicture(76, 156, 20, `<svg x="28" y="10" width="20" height="20" viewBox="0 0 120 120"><use href="#mascot"/></svg><g text-anchor="middle"><text x="38" y="51" font-size="16">14.8</text><text x="38" y="65" font-size="10.5" fill="#8b93a1"><tspan fill="var(--accent)">↓</tspan> MB/s</text><text x="38" y="90" font-size="13" fill="#8b93a1">820</text><text x="38" y="104" font-size="10.5" fill="#8b93a1"><tspan fill="var(--ok)">↑</tspan> KB/s</text><text x="38" y="141">68%</text></g><rect x="14" y="118" width="48" height="4" rx="2" fill="#2e333c"/><rect x="14" y="118" width="33" height="4" rx="2" fill="var(--accent)"/>`),
+};
+
 function applyAppearance(theme, accentColor, widgetShape) {
   theme = theme || "dark";
   accentColor = accentColor || "#e8934a";
@@ -1841,6 +1915,13 @@ function applyAppearance(theme, accentColor, widgetShape) {
     const pillContent = pw.querySelector(".pw-pill-content");
     const cardContent = pw.querySelector(".pw-card-content");
     const miniContent = pw.querySelector(".pw-mini-content");
+    const picture = pw.querySelector(".pw-picture");
+    const drawn = WIDGET_PICTURES[widgetShape];
+    pw.classList.toggle("is-picture", !!drawn);
+    if (picture) {
+      picture.innerHTML = drawn || "";
+      picture.classList.toggle("hidden", !drawn);
+    }
     const spark = $("pw-spark");
     if (pillContent) pillContent.classList.toggle("hidden", widgetShape !== "pill");
     if (cardContent) cardContent.classList.toggle("hidden", widgetShape !== "card");
@@ -2093,7 +2174,7 @@ async function loadExtensionStatus() {
 
     if (badgeEl) {
       if (data.folder_exists && data.manifest_exists) {
-        badgeEl.textContent = `v${data.version || "0.1.0"} (Bundled & Ready)`;
+        badgeEl.textContent = `v${data.version || "0.2.0"} (Bundled & Ready)`;
         badgeEl.className = "ext-version-badge ready";
       } else {
         badgeEl.textContent = "Not Located";
@@ -2366,6 +2447,42 @@ function connect() {
   };
 }
 
+// ---------- new versions ----------
+
+/// `asked`: by a click. Otherwise every version is mentioned once.
+async function checkForUpdate(asked) {
+  const btn = $("about-check");
+  btn.disabled = true;
+  try {
+    if (!asked) {
+      const cfg = await (await api("/api/config")).json();
+      if (cfg.check_updates === false) return;
+    }
+    const res = await api(`/api/app/update${asked ? "?refresh=true" : ""}`);
+    if (!res.ok) throw new Error(await res.text());
+    const info = await res.json();
+    if (!info.available) {
+      if (asked) notice(`mDm ${info.current} is the newest version.`);
+      return;
+    }
+    if (!asked && localStorage.getItem("mdm-update-seen") === info.version) return;
+    localStorage.setItem("mdm-update-seen", info.version);
+    showToast({
+      type: "info",
+      title: `mDm ${info.version} is available`,
+      message: `You have ${info.current}. The mDm app can install it for you, under About.`,
+      timeout: 0,
+      actions: [{ label: "What is new", onClick: () => window.open(info.page, "_blank", "noopener") }],
+    });
+  } catch (e) {
+    if (asked) notice(`Could not look for updates: ${e.message}`, true);
+  } finally {
+    btn.disabled = false;
+  }
+}
+$("about-check").addEventListener("click", () => checkForUpdate(true));
+setTimeout(checkForUpdate, 4000, false);
+
 let healthTimer = 0;
 function healthSoon() {
   clearTimeout(healthTimer);
@@ -2377,6 +2494,7 @@ async function pollHealth() {
     const res = await api("/api/health");
     if (!res.ok) throw new Error(res.status);
     const h = await res.json();
+    if (h.version) $("about-version").textContent = `v${h.version}`;
     const parts = [];
     if (h.running > 0) parts.push(`${h.running} running`);
     if (h.queued > 0) parts.push(`${h.queued} queued`);

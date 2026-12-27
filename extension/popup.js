@@ -99,12 +99,16 @@ async function refreshMedia() {
 
 // --- Adding a download ----------------------------------------------------------------
 
+let known = ""; // what mDm has already; asking for it again means it
+
 async function add(payload, clear) {
+  const same = JSON.stringify(payload);
   say($("message"), "Adding…");
   $("add").classList.add("busy");
-  const res = await ask("SEND_TO_MDM", { payload });
+  const res = await ask("SEND_TO_MDM", { payload: { ...payload, check: same !== known } });
+  known = res?.duplicate?.finished ? same : "";
   $("add").classList.remove("busy");
-  say($("message"), res?.ok ? "Added to mDm." : res?.error || "mDm did not answer.", !res?.ok);
+  say($("message"), res?.ok ? "Added to mDm." : known ? "You already have this file. Do it again for a second copy." : res?.error || "mDm did not answer.", !res?.ok);
   if (res?.ok && clear) $("quick-url").value = "";
   refreshStatus();
   return !!res?.ok;

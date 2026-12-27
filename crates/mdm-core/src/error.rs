@@ -21,6 +21,10 @@ pub enum Error {
     #[error("{0}")]
     Invalid(String),
 
+    /// Asked to check first, and it is there already.
+    #[error("This download is already in the list")]
+    Duplicate(Box<crate::model::Job>),
+
     #[error("engine: {0}")]
     Engine(String),
 }

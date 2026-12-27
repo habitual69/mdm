@@ -33,6 +33,8 @@ fn daemon_args(cfg: &Config, port: u16, session: &Path, log: &Path, conf: &Path)
         format!("--stop-with-process={}", std::process::id()),
         format!("--dir={}", cfg.output_dir.display()),
         "--continue=true".into(),
+        // Seconds; its notes about the parts are shown in the window of the download.
+        "--auto-save-interval=2".into(),
         "--always-resume=true".into(),
         "--auto-file-renaming=false".into(),
         "--use-head=false".into(),

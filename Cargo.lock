@@ -2814,7 +2814,7 @@ checksum = "47e1ffaa40ddd1f3ed91f717a33c8c0ee23fff369e3aa8772b9605cc1d22f4c3"
 
 [[package]]
 name = "mdm-app"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "dirs 6.0.0",
  "eframe",
@@ -2822,12 +2822,14 @@ dependencies = [
  "egui_kittest",
  "image",
  "ksni",
+ "mdm-bins",
  "mdm-core",
  "mdm-server",
  "reqwest",
  "rfd",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
  "tokio-util",
  "tracing",
@@ -2840,7 +2842,7 @@ dependencies = [
 
 [[package]]
 name = "mdm-bins"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "flate2",
  "mdm-core",
@@ -2856,7 +2858,7 @@ dependencies = [
 
 [[package]]
 name = "mdm-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -2873,7 +2875,7 @@ dependencies = [
 
 [[package]]
 name = "mdm-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -2892,7 +2894,7 @@ dependencies = [
 
 [[package]]
 name = "mdm-engine-aria2"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -2908,7 +2910,7 @@ dependencies = [
 
 [[package]]
 name = "mdm-engine-ytdlp"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -2924,7 +2926,7 @@ dependencies = [
 
 [[package]]
 name = "mdm-server"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "axum",

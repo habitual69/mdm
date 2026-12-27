@@ -60,6 +60,8 @@ enum Cmd {
         kind: Option<KindArg>,
         #[arg(short = 'o', long = "out", help = "override output dir")]
         out: Option<PathBuf>,
+        #[arg(long, help = "download again what is already there")]
+        again: bool,
     },
     /// List jobs (live with --watch).
     Ls {
@@ -70,6 +72,8 @@ enum Cmd {
     Pause { id: String },
     /// Resume a job by (prefix of) id.
     Resume { id: String },
+    /// Put a waiting job, by (prefix of) id, at the front of the queue.
+    Next { id: String },
     /// Remove a job (files stay on disk).
     Rm { id: String },
     /// Stream live queue updates (Ctrl-C to stop).
@@ -91,7 +95,7 @@ async fn dispatch(cmd: Cmd) -> Result<()> {
         Cmd::Daemon => run_daemon().await,
         Cmd::Setup { force, only } => run_setup(force, only).await,
         Cmd::Update { only } => run_setup(true, only.or_else(|| Some("yt-dlp".to_string()))).await,
-        Cmd::Add { urls, format, kind, out } => {
+        Cmd::Add { urls, format, kind, out, again } => {
             if urls.is_empty() {
                 bail!("add: give at least one URL");
             }
@@ -105,10 +109,19 @@ async fn dispatch(cmd: Cmd) -> Result<()> {
                     "kind": kind.map(|k| k.to_kind().as_str()),
                     "format": format,
                     "output_dir": out,
+                    "check_duplicate": !again,
                 });
-                let job: mdm_core::Job =
+                let answer: serde_json::Value =
                     api.call(Method::POST, "api/jobs", Some(&body)).await.with_context(|| format!("add {url}"))?;
-                println!("queued {}  {}", short(&job.id), job.url);
+                let known = answer.get("duplicate").is_some();
+                let job = if known { answer["duplicate"].clone() } else { answer };
+                let job: mdm_core::Job = serde_json::from_value(job).context("unexpected answer from the mDm daemon")?;
+                if known {
+                    let place = job.output_path.as_ref().map(|p| format!(": {}", p.display())).unwrap_or_default();
+                    println!("skipped {}  is already there ({}{place}); use --again for another copy", short(&job.id), job.state.as_str());
+                } else {
+                    println!("queued {}  {}", short(&job.id), job.url);
+                }
             }
             println!("watch: mdm ls --watch");
             Ok(())
@@ -120,6 +133,7 @@ async fn dispatch(cmd: Cmd) -> Result<()> {
         Cmd::Ls { watch: true } | Cmd::Watch => watch().await,
         Cmd::Pause { id } => job_action("pause", &id).await,
         Cmd::Resume { id } => job_action("resume", &id).await,
+        Cmd::Next { id } => job_action("next", &id).await,
         Cmd::Rm { id } => job_action("remove", &id).await,
         Cmd::Doctor => doctor().await,
     }
@@ -131,9 +145,11 @@ async fn job_action(action: &str, prefix: &str) -> Result<()> {
     let (method, path, done) = match action {
         "remove" => (Method::DELETE, format!("api/jobs/{id}"), "removed"),
         "pause" => (Method::POST, format!("api/jobs/{id}/pause"), "paused"),
+        "next" => (Method::POST, format!("api/jobs/{id}/move"), "next:"),
         _ => (Method::POST, format!("api/jobs/{id}/resume"), "resumed"),
     };
-    api.call::<serde_json::Value>(method, &path, None).await?;
+    let body = (action == "next").then(|| json!({ "first": true }));
+    api.call::<serde_json::Value>(method, &path, body.as_ref()).await?;
     println!("{done} {}{}", short(&id), if action == "remove" { " (files on disk untouched)" } else { "" });
     Ok(())
 }
@@ -185,7 +201,8 @@ impl Api {
         let resp = req.send().await.context("request to the mDm daemon")?;
         let status = resp.status();
         let text = resp.text().await?;
-        if !status.is_success() {
+        // A conflict is a duplicate, and says which one.
+        if !status.is_success() && status != reqwest::StatusCode::CONFLICT {
             bail!("{text} ({status})");
         }
         serde_json::from_str(&text).context("unexpected answer from the mDm daemon")

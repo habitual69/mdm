@@ -4,7 +4,7 @@ use eframe::egui::{
     self, Color32, CursorIcon, Id, Rect, ScrollArea, Sense, Stroke, StrokeKind, Ui, WidgetInfo,
     Role, pos2, vec2,
 };
-use mdm_core::Config;
+use mdm_core::{Config, WIDGET_SHAPES};
 use reqwest::Method;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -56,6 +56,8 @@ const SECTIONS: [(Section, &str, Icon); 7] = [
 pub struct Draft {
     pub cfg: Config,
     pub output_dir: String,
+    /// Empty for the usual one.
+    pub temp_dir: String,
     speed_limit: String,
     proxy: String,
 }
@@ -64,6 +66,7 @@ impl Draft {
     pub fn new(cfg: &Config) -> Draft {
         Draft {
             output_dir: cfg.output_dir.to_string_lossy().into_owned(),
+            temp_dir: cfg.temp_dir.as_ref().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default(),
             speed_limit: cfg.speed_limit.clone().unwrap_or_default(),
             proxy: cfg.proxy.clone().unwrap_or_default(),
             cfg: cfg.clone(),
@@ -76,6 +79,8 @@ impl Draft {
         let text = |s: &str| Some(s.trim().to_string()).filter(|s| !s.is_empty());
         json!({
             "output_dir": self.output_dir.trim(),
+            "temp_dir": text(&self.temp_dir),
+            "progress_window": c.progress_window,
             "speed_limit": text(&self.speed_limit),
             "proxy": text(&self.proxy),
             "max_concurrent": c.max_concurrent,
@@ -107,6 +112,7 @@ impl Draft {
             "ytdlp_embed_subs": c.ytdlp_embed_subs,
             "ytdlp_auto_update": c.ytdlp_auto_update,
             "ytdlp_update_channel": c.ytdlp_update_channel,
+            "check_updates": c.check_updates,
             "theme": c.theme,
             "accent_color": c.accent_color,
             "widget_shape": c.widget_shape,
@@ -185,6 +191,43 @@ impl State {
     fn engine(&mut self, name: &str) -> &mut Engine {
         self.engines.entry(name.to_string()).or_default()
     }
+}
+
+/// One tile for each design of the speed widget, with its outline and name.
+fn designs(ui: &mut Ui, shape: &mut String) {
+    let p = Pal::of(ui.ctx());
+    let gap = 8.0;
+    let columns = if ui.available_width() < 400.0 { 2 } else { 4 };
+    let tile = vec2((ui.available_width() - gap * (columns as f32 - 1.0)) / columns as f32, 74.0);
+    let current = floating::look(shape).0;
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing = vec2(gap, gap);
+        for row in WIDGET_SHAPES.chunks(columns) {
+            ui.horizontal(|ui| {
+                for name in row {
+                    let (text, size) = floating::look(name);
+                    let on = text == current;
+                    let (r, resp) = ui.allocate_exact_size(tile, Sense::click());
+                    resp.widget_info(|| WidgetInfo::selected(Role::RadioButton, true, on, text));
+                    let hot = ui.ctx().animate_bool(resp.id, resp.hovered() || resp.has_focus());
+                    let chosen = anim::switch(ui.ctx(), resp.id, on);
+                    let fill = theme::mix(theme::mix(p.raised, p.hover, hot), p.tint(p.accent), chosen);
+                    let edge = Stroke::new(1.0 + 0.5 * chosen, theme::mix(p.line, p.accent, chosen));
+                    ui.painter().rect(r, theme::RADIUS, fill, edge, StrokeKind::Inside);
+                    let ink = theme::mix(theme::mix(p.muted, p.text, hot), p.accent_text, chosen);
+                    let scale = 0.24;
+                    let small = Rect::from_center_size(r.center_top() + vec2(0.0, 27.0), size * scale);
+                    let round = (floating::radius(name) * scale).ceil() as u8;
+                    ui.painter().rect(small, round, ink.gamma_multiply(0.18), Stroke::new(1.4, ink), StrokeKind::Inside);
+                    let g = w::galley(ui, text, semibold(12.0), ink, tile.x - 8.0, 1);
+                    ui.painter().galley(pos2(r.center().x - g.size().x / 2.0, r.bottom() - 9.0 - g.size().y), g, ink);
+                    if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                        *shape = (*name).into();
+                    }
+                }
+            });
+        }
+    });
 }
 
 impl App {
@@ -326,10 +369,25 @@ impl App {
             });
             w::note(ui, "For new downloads. Files are sorted into folders by type.");
             ui.add_space(6.0);
+            w::label(ui, "Temporary folder", regular(13.5), p.text);
+            ui.horizontal(|ui| {
+                let width = ui.available_width() - 34.0 - 8.0;
+                let d = &mut self.settings.draft;
+                let usual = Config { output_dir: d.output_dir.trim().into(), temp_dir: None, ..Config::default() }.temp_root();
+                w::input(ui, Id::unique("set-temp"), &mut d.temp_dir, &usual.to_string_lossy(), "Temporary folder", width, None);
+                if Btn::secondary("").icon(Icon::Folder).width(34.0).show(ui).on_hover_text("Choose a temporary folder").clicked() {
+                    let start = if d.temp_dir.trim().is_empty() { d.output_dir.trim() } else { d.temp_dir.trim() };
+                    self.backend.pick_temp_folder(start.into());
+                }
+            });
+            w::note(ui, "Files stay here until they are complete. On the drive of the download folder they move at once, from another one they are copied.");
+            ui.add_space(6.0);
             let c = &mut self.settings.draft.cfg;
             number(ui, "Downloads at the same time", "The others wait in the queue.", &mut c.max_concurrent, 1..=16, 1);
             number(ui, "Retries per download", "0 gives up at the first error.", &mut c.max_retries, 0..=10, 1);
             switch(ui, "Start with the computer", "mDm opens in the tray when you sign in.", &mut c.autostart);
+            switch(ui, "Look for new versions", "Asks GitHub once a day. Nothing is installed without your click.", &mut c.check_updates);
+            switch(ui, "Window for each download", "Opens when a download starts, with its progress, speed limit and details. Not for playlists.", &mut c.progress_window);
             switch(ui, "Desktop notifications", "When a download finishes or fails.", &mut c.notifications_enabled);
             switch(ui, "Notification sound", "A short chime when a download finishes or fails.", &mut c.notification_sound);
             w::note(ui, format!("Settings file: {}", mdm_core::config_path().display()));
@@ -499,19 +557,9 @@ impl App {
                 }
             });
             ui.add_space(4.0);
-            w::row(ui, "Speed widget", "A small window that stays on top of the others.", 300.0, |ui| {
-                let names = floating::SHAPES;
-                let tabs = [
-                    Tab { text: "Pill", icon: None, count: None },
-                    Tab { text: "Card", icon: None, count: None },
-                    Tab { text: "Minimal", icon: None, count: None },
-                ];
-                let on = names.iter().position(|n| *n == c.widget_shape).unwrap_or(0);
-                if let Some(i) = w::segments(ui, "shape", &tabs, on, true) {
-                    c.widget_shape = names[i].into();
-                }
-            });
-            let (stage, _) = ui.allocate_exact_size(vec2(ui.available_width(), 124.0), Sense::hover());
+            w::label(ui, "Speed widget", regular(13.5), p.text);
+            w::note(ui, "A small window that stays on top of the others.");
+            let (stage, _) = ui.allocate_exact_size(vec2(ui.available_width(), 172.0), Sense::hover());
             ui.painter().rect(stage, theme::RADIUS, p.panel, Stroke::new(1.0, p.line), StrokeKind::Inside);
             let mut speed = Speed::default();
             for i in 0..Speed::LEN {
@@ -521,6 +569,7 @@ impl App {
             let totals = Totals { running: 2, down: 15_518_924, up: 839_680, progress: 68.0 };
             let size = floating::size(&c.widget_shape);
             floating::paint(ui, Rect::from_center_size(stage.center(), size), &c.widget_shape, &totals, &speed);
+            designs(ui, &mut c.widget_shape);
         });
     }
 

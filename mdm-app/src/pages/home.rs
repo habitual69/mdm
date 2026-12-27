@@ -157,8 +157,7 @@ impl App {
             self.open_playlist();
             return;
         }
-        self.home.busy = true;
-        self.backend.post("/api/jobs", self.home.request(&self.cfg), Reply::Added);
+        self.add_job(self.home.request(&self.cfg));
     }
 
     pub fn home_page(&mut self, ui: &mut Ui) {
@@ -363,7 +362,7 @@ impl App {
                 }
             });
             if self.home.output.is_none() {
-                w::note(ui, "Files are sorted into folders such as Videos, Audios and Document.");
+                w::note(ui, "Files are sorted into folders such as Videos, Audios and Documents.");
             }
 
             let mut open = self.home.advanced;

@@ -15,6 +15,8 @@ use crate::model::{EngineKind, Job, JobPatch};
 #[derive(Debug, Clone, Default)]
 pub struct JobDone {
     pub output_path: Option<PathBuf>,
+    /// Set by the queue when it moved the file to another folder.
+    pub output_dir: Option<PathBuf>,
     pub title: Option<String>,
 }
 
@@ -91,6 +93,12 @@ pub trait Engine: Send + Sync + 'static {
 
     /// Live progress of one job to completion. Must observe `ctx.cancel`.
     async fn run(&self, job: Job, ctx: EngineCtx) -> std::result::Result<JobDone, JobError>;
+
+    /// Adopt `job.speed_limit` for a running job. `false`: it has to be started
+    /// again for that.
+    async fn set_limit(&self, _job: &Job) -> bool {
+        false
+    }
 
     /// Best-effort kill while the job is running (used on job removal).
     async fn remove(&self, _job: &Job) {}

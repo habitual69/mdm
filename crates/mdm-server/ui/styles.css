@@ -1720,6 +1720,10 @@ select option {
   box-shadow: 0 1px 4px rgba(0, 0, 0, 0.15), inset 0 0 0 1px var(--line);
 }
 
+.widget-shape-row {
+  flex-wrap: wrap;
+}
+
 /* color palette swatches */
 .color-palette-row {
   display: flex;
@@ -1832,6 +1836,15 @@ select option {
   width: 250px;
   border-radius: 99px;
   padding: 6px 12px;
+}
+.preview-widget.is-picture {
+  background: none;
+  border: 0;
+  box-shadow: none;
+  padding: 0;
+}
+.pw-picture svg {
+  display: block;
 }
 .preview-widget.is-minimalistic {
   width: 156px;

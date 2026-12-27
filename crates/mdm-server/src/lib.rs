@@ -11,7 +11,8 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use base64::Engine as _;
-use mdm_core::{Config, Event, Job, JobState, NewJobReq, Queue};
+use mdm_bins::app_update::{Release, Updater, is_newer};
+use mdm_core::{Config, Event, Job, JobState, NewJobReq, Place, Queue};
 use mdm_engine_aria2::Aria2Engine;
 use mdm_engine_ytdlp::Ytdlp;
 use serde_json::json;
@@ -73,6 +74,8 @@ pub struct AppState {
     queue: Arc<Queue>,
     window_tx: Option<WindowTx>,
     ytdlp_update: Arc<tokio::sync::RwLock<YtdlpUpdateState>>,
+    /// The newest version of mDm, and when that was found out.
+    release: Arc<tokio::sync::Mutex<Option<(std::time::Instant, Release)>>>,
     access: Arc<auth::Access>,
     /// Held while the config is read, changed and written back.
     config_lock: Arc<tokio::sync::Mutex<()>>,
@@ -90,6 +93,7 @@ impl AppState {
             queue,
             window_tx,
             ytdlp_update: Arc::default(),
+            release: Arc::default(),
             access,
             config_lock: Arc::default(),
             shutdown,
@@ -117,6 +121,9 @@ pub fn router(state: AppState) -> Router {
         .route("/api/jobs/{id}", get(get_job).delete(delete_job))
         .route("/api/jobs/{id}/pause", post(pause_job))
         .route("/api/jobs/{id}/resume", post(resume_job))
+        .route("/api/jobs/{id}/move", post(move_job))
+        .route("/api/jobs/{id}/limit", post(limit_job))
+        .route("/api/jobs/{id}/parts", get(job_parts))
         .route("/api/jobs/{id}/open-folder", post(open_job_folder))
         .route("/api/events", get(ws_events))
         .route("/api/window/minimize", post(window_minimize))
@@ -133,6 +140,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/bins/ytdlp-status", get(get_ytdlp_update_status))
         .route("/api/bins/check", post(check_bin_update))
         .route("/api/bins/update", post(update_bin))
+        .route("/api/app/update", get(app_update))
         .route("/api/extension/status", get(get_extension_status))
         .route("/api/extension/open-browser", post(open_browser_extension))
         .route("/api/extension/open-folder", post(open_extension_folder))
@@ -306,7 +314,7 @@ impl Notifier {
                 self.announced.remove(&id);
                 return None;
             }
-            Event::QueueIdle => return None,
+            Event::QueueReordered | Event::QueueIdle => return None,
         };
         match job.state {
             JobState::Done if self.announced.insert(job.id.clone()) => {
@@ -707,6 +715,8 @@ struct BatchJobsReq {
 #[derive(serde::Serialize)]
 struct BatchJobsResp {
     added: usize,
+    /// Numbers of the requests that were already there, counted from 0.
+    duplicates: Vec<usize>,
     /// Why the others were refused.
     errors: Vec<String>,
 }
@@ -719,16 +729,50 @@ async fn batch_add_jobs(
         return Err((StatusCode::BAD_REQUEST, "too many jobs in one request".into()));
     }
     blocking(move || {
-        let mut resp = BatchJobsResp { added: 0, errors: Vec::new() };
-        for job_req in req.jobs {
+        let mut resp = BatchJobsResp { added: 0, duplicates: Vec::new(), errors: Vec::new() };
+        for (i, job_req) in req.jobs.into_iter().enumerate() {
             match st.queue.add(job_req) {
                 Ok(_) => resp.added += 1,
+                Err(mdm_core::Error::Duplicate(_)) => resp.duplicates.push(i),
                 Err(e) => resp.errors.push(e.to_string()),
             }
         }
         Ok(Json(resp))
     })
     .await
+}
+
+// --- new versions of mDm -----------------------------------------------------
+
+#[derive(serde::Deserialize)]
+struct UpdateQuery {
+    /// Ask GitHub again, however long ago the last time was.
+    #[serde(default)]
+    refresh: bool,
+}
+
+#[derive(serde::Serialize)]
+struct UpdateInfo {
+    current: &'static str,
+    available: bool,
+    #[serde(flatten)]
+    release: Release,
+}
+
+async fn app_update(State(st): State<AppState>, Query(q): Query<UpdateQuery>) -> ApiResult<Json<UpdateInfo>> {
+    const KEEP: Duration = Duration::from_secs(6 * 3600);
+    let mut known = st.release.lock().await;
+    let release = match &*known {
+        Some((at, release)) if !q.refresh && at.elapsed() < KEEP => release.clone(),
+        _ => {
+            let bad = |e: mdm_core::Error| (StatusCode::BAD_GATEWAY, e.to_string());
+            let release = Updater::new(st.queue.config().proxy.as_deref()).map_err(bad)?.latest().await.map_err(bad)?;
+            *known = Some((std::time::Instant::now(), release.clone()));
+            release
+        }
+    };
+    let current = env!("CARGO_PKG_VERSION");
+    Ok(Json(UpdateInfo { current, available: is_newer(&release.version, current), release }))
 }
 
 // --- download settings ------------------------------------------------------
@@ -809,6 +853,9 @@ where
 struct ConfigUpdate {
     max_concurrent: Option<u32>,
     output_dir: Option<std::path::PathBuf>,
+    #[serde(default, deserialize_with = "deserialize_some")]
+    temp_dir: Option<Option<String>>,
+    progress_window: Option<bool>,
     seed_minutes: Option<u32>,
     max_retries: Option<u32>,
     #[serde(default, deserialize_with = "deserialize_some")]
@@ -843,6 +890,7 @@ struct ConfigUpdate {
     ytdlp_embed_subs: Option<bool>,
     ytdlp_auto_update: Option<bool>,
     ytdlp_update_channel: Option<String>,
+    check_updates: Option<bool>,
     theme: Option<String>,
     accent_color: Option<String>,
     widget_shape: Option<String>,
@@ -890,11 +938,9 @@ fn apply_update(mut cfg: Config, up: ConfigUpdate) -> ApiResult<Config> {
     if let Some(v) = up.speed_limit {
         if let Some(raw) = v {
             let t = raw.trim().to_string();
-            let upper = t.to_ascii_uppercase();
-            let num = upper.strip_suffix(['K', 'M', 'G']).unwrap_or(&upper);
             if t.is_empty() {
                 cfg.speed_limit = None;
-            } else if num.is_empty() || !num.chars().all(|c| c.is_ascii_digit()) {
+            } else if mdm_core::parse_speed(&t).is_none() {
                 return Err((StatusCode::BAD_REQUEST, format!("speed_limit: bad value {raw:?} (use e.g. 500K, 5M, 1G)")));
             } else {
                 cfg.speed_limit = Some(t);
@@ -997,6 +1043,9 @@ fn apply_update(mut cfg: Config, up: ConfigUpdate) -> ApiResult<Config> {
     if let Some(v) = up.ytdlp_auto_update {
         cfg.ytdlp_auto_update = v;
     }
+    if let Some(v) = up.check_updates {
+        cfg.check_updates = v;
+    }
     if let Some(v) = up.ytdlp_update_channel {
         let s = v.trim().to_ascii_lowercase();
         if matches!(s.as_str(), "stable" | "nightly") {
@@ -1019,9 +1068,22 @@ fn apply_update(mut cfg: Config, up: ConfigUpdate) -> ApiResult<Config> {
     }
     if let Some(s) = up.widget_shape {
         let s_clean = s.trim().to_lowercase();
-        if matches!(s_clean.as_str(), "pill" | "card" | "minimalistic") {
+        if mdm_core::WIDGET_SHAPES.contains(&s_clean.as_str()) {
             cfg.widget_shape = s_clean;
         }
+    }
+    if let Some(v) = up.progress_window {
+        cfg.progress_window = v;
+    }
+    if let Some(v) = up.temp_dir {
+        let dir = v.as_deref().map(str::trim).filter(|d| !d.is_empty()).map(std::path::PathBuf::from);
+        if dir.as_ref().is_some_and(|d| !d.is_absolute()) {
+            return Err((StatusCode::BAD_REQUEST, "The temporary folder must be a full path.".into()));
+        }
+        if let Some(Err(e)) = dir.as_ref().map(std::fs::create_dir_all) {
+            return Err((StatusCode::BAD_REQUEST, format!("The temporary folder cannot be created: {e}")));
+        }
+        cfg.temp_dir = dir;
     }
     if let Some(v) = up.notifications_enabled {
         cfg.notifications_enabled = v;
@@ -1069,9 +1131,15 @@ async fn health(State(st): State<AppState>) -> impl IntoResponse {
 async fn add_job(
     State(st): State<AppState>,
     Json(req): Json<NewJobReq>,
-) -> Result<(StatusCode, Json<Job>), (StatusCode, String)> {
-    blocking(move || {
-        st.queue.add(req).map(|job| (StatusCode::CREATED, Json(job))).map_err(err_reply)
+) -> ApiResult<Response> {
+    blocking(move || match st.queue.add(req) {
+        Ok(job) => Ok((StatusCode::CREATED, Json(job)).into_response()),
+        // Only for clients that asked for it, with `check_duplicate`.
+        Err(mdm_core::Error::Duplicate(job)) => {
+            let error = "This download is already in the list";
+            Ok((StatusCode::CONFLICT, Json(json!({ "error": error, "duplicate": job }))).into_response())
+        }
+        Err(e) => Err(err_reply(e)),
     })
     .await
 }
@@ -1143,6 +1211,55 @@ async fn resume_job(
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     st.queue.resume(&id).await.map_err(err_reply)?;
     Ok(Json(json!({ "resumed": id })))
+}
+
+#[derive(serde::Deserialize)]
+struct LimitReq {
+    /// Bytes per second, 0 for no limit.
+    speed: i64,
+}
+
+async fn limit_job(
+    State(st): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<LimitReq>,
+) -> ApiResult<Json<serde_json::Value>> {
+    st.queue.limit(&id, req.speed).await.map_err(err_reply)?;
+    Ok(Json(json!({ "limited": id })))
+}
+
+/// `null` when nothing is known about the parts.
+async fn job_parts(
+    State(st): State<AppState>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Option<mdm_core::Parts>>> {
+    blocking(move || st.queue.parts(&id).map(Json).map_err(err_reply)).await
+}
+
+#[derive(serde::Deserialize)]
+struct MoveReq {
+    /// In front of this waiting download; without it, to the end.
+    before: Option<String>,
+    /// To the front, whatever is there.
+    #[serde(default)]
+    first: bool,
+}
+
+async fn move_job(
+    State(st): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<MoveReq>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let place = match req.before {
+        _ if req.first => Place::First,
+        Some(other) => Place::Before(other),
+        None => Place::Last,
+    };
+    blocking(move || {
+        st.queue.move_job(&id, &place).map_err(err_reply)?;
+        Ok(Json(json!({ "moved": id })))
+    })
+    .await
 }
 
 async fn pause_all_jobs(
@@ -1295,6 +1412,9 @@ async fn ws_forward(mut socket: WebSocket, st: AppState) {
                 let text = match ev {
                     Ok(Event::JobUpdated { job }) => json!({ "type": "job_updated", "job": job }),
                     Ok(Event::JobRemoved { id }) => json!({ "type": "job_removed", "id": id }),
+                    Ok(Event::QueueReordered) => {
+                        if send_snapshot(&mut socket, &st).await { continue } else { return }
+                    }
                     Ok(Event::QueueIdle) => json!({ "type": "queue_idle" }),
                     // Fell behind: the client missed changes, so start it afresh.
                     Err(RecvError::Lagged(_)) => {

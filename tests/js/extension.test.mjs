@@ -197,6 +197,23 @@ test("download later adds a paused job in one request", async () => {
   assert.equal(JSON.parse(jobs[0].body).paused, true);
 });
 
+test("what is there already is only added again when it is meant", async () => {
+  const known = { id: "a-1", state: "done", url: zip.url, output_path: "C:/secret/file.zip" };
+  const server = mdm((method, path, init) => path === "/api/jobs" && JSON.parse(init.body).check_duplicate && [409, { error: "x", duplicate: known }]);
+  const { calls, send } = background({ server });
+  const res = await send({ action: "SEND_TO_MDM", payload: { url: zip.url, kind: "direct", check: true } });
+  assert.equal(res.ok, false);
+  // Nothing more about the user's files reaches the page.
+  assert.deepEqual({ ...res.duplicate }, { id: "a-1", finished: true });
+  assert.equal((await send({ action: "SEND_TO_MDM", payload: { url: zip.url, kind: "direct" } })).ok, true);
+
+  assert.equal((await send({ action: "SHOW_FILE", id: "a-1" })).ok, true);
+  assert.equal(calls.requests.at(-1).path, "/api/jobs/a-1/open-folder");
+  const n = calls.requests.length;
+  assert.equal((await send({ action: "SHOW_FILE", id: "../config" })).ok, false);
+  assert.equal(calls.requests.length, n);
+});
+
 test("unsafe addresses are refused", async () => {
   const { calls, send } = background({ server: mdm() });
   for (const url of ["javascript:alert(1)", "file:///etc/passwd", "blob:https://a/1", ""]) {

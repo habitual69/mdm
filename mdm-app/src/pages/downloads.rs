@@ -8,7 +8,7 @@ use eframe::egui::{
 };
 use mdm_core::{Config, Job, JobState};
 use reqwest::Method;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::anim;
 use crate::app::{App, Page, Speed};
@@ -50,6 +50,14 @@ pub struct State {
     open_error: Option<String>,
     /// Unfinished download that is about to be removed.
     pub confirm: Option<(String, String)>,
+    drag: Option<Drag>,
+}
+
+/// A waiting download on its way to another place in the queue.
+struct Drag {
+    id: String,
+    /// Where the pointer holds the card, from its top.
+    grab: f32,
 }
 
 pub fn search_id() -> Id {
@@ -79,12 +87,48 @@ fn grouped(jobs: &[Job], filter: Filter, category: Option<Category>, search: &st
         }
     }
     // The next one to start is on top; everything else is newest first.
-    groups[1].1.reverse();
+    groups[1].1.sort_by_key(|i| jobs[*i].position);
     groups.retain(|(_, list)| !list.is_empty());
     groups
 }
 
-fn ago(job: &Job) -> String {
+/// The waiting downloads, next one first.
+fn waiting(jobs: &[Job]) -> Vec<String> {
+    let mut list: Vec<&Job> = jobs.iter().filter(|j| j.state == JobState::Queued).collect();
+    list.sort_by_key(|j| j.position);
+    list.into_iter().map(|j| j.id.clone()).collect()
+}
+
+/// Which download `id` has to go before when it was dropped at its place in
+/// `shown`. Others may be hidden by the search: it then stays behind the one
+/// that is shown above it.
+fn before(queue: &[String], shown: &[&str], id: &str) -> Option<String> {
+    let at = shown.iter().position(|s| *s == id)?;
+    if let Some(next) = shown.get(at + 1) {
+        return Some(next.to_string());
+    }
+    let above = shown.get(at.checked_sub(1)?)?;
+    let mut rest = queue.iter().filter(|q| *q != id).skip_while(|q| q != above);
+    rest.nth(1).cloned()
+}
+
+/// What the server is about to do, so that nothing jumps back meanwhile.
+fn reorder(jobs: &mut [Job], id: &str, before: Option<&str>) {
+    let old = waiting(jobs);
+    let mut places: Vec<i64> = jobs.iter().filter(|j| j.state == JobState::Queued).map(|j| j.position).collect();
+    places.sort_unstable();
+    let mut new: Vec<&String> = old.iter().filter(|q| *q != id).collect();
+    let Some(own) = old.iter().find(|q| *q == id) else { return };
+    let to = before.and_then(|b| new.iter().position(|q| *q == b)).unwrap_or(new.len());
+    new.insert(to, own);
+    for (q, place) in new.iter().zip(places) {
+        if let Some(job) = jobs.iter_mut().find(|j| j.id == **q) {
+            job.position = place;
+        }
+    }
+}
+
+pub fn ago(job: &Job) -> String {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
     match now - job.updated_at.timestamp() {
         s if s < 60 => "just now".into(),
@@ -186,8 +230,14 @@ impl App {
     fn list(&mut self, ui: &mut Ui, groups: &[(JobState, Vec<usize>)], p: Pal) {
         const HEAD: f32 = 30.0;
         const GAP: f32 = 8.0;
+        const STEP: f32 = QUEUED + GAP;
         let width = ui.available_width();
         let mut action = None;
+        let mut dropped = None;
+        let queue = waiting(&self.jobs);
+        let first = queue.first();
+        let pointer = ui.input(|i| i.pointer.latest_pos());
+        let held = self.downloads.drag.as_ref().map(|d| (d.id.clone(), d.grab));
         ui.scope(|ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             // The scroll bar runs in the margin, beside the cards.
@@ -202,6 +252,7 @@ impl App {
                 // Everything glides to a new place, but not after a change of what is listed.
                 let place = Id::unique(("place", key, &self.downloads.search));
                 let visible = |y: f32, h: f32| y + h >= view.top() && y <= view.bottom();
+                let mut lifted = None;
                 for (state, list) in groups {
                     if visible(y, HEAD) {
                         let y = anim::glide(ui.ctx(), place.with(state.as_str()), y, anim::SOFT);
@@ -211,7 +262,25 @@ impl App {
                         w::text_at(ui, c + vec2(used + 7.0, 0.0), &list.len().to_string(), regular(12.5), p.muted.gamma_multiply(0.8), 60.0);
                     }
                     y += HEAD;
-                    for i in list {
+                    // The held card follows the pointer, and the others make room.
+                    let mut list = list.clone();
+                    if *state == JobState::Queued
+                        && let Some((id, grab)) = &held
+                        && let Some(from) = list.iter().position(|i| self.jobs[*i].id == *id)
+                        && let Some(pointer) = pointer
+                    {
+                        let top = (pointer.y - origin.y - grab).clamp(y, y + STEP * (list.len() - 1) as f32);
+                        let i = list.remove(from);
+                        list.insert(((top - y) / STEP).round() as usize, i);
+                        lifted = Some((i, top));
+                        let shown: Vec<&str> = list.iter().map(|i| self.jobs[*i].id.as_str()).collect();
+                        dropped = Some(before(&queue, &shown, id));
+                    }
+                    for i in &list {
+                        if lifted.is_some_and(|(l, _)| l == *i) {
+                            y += STEP;
+                            continue;
+                        }
                         let job = &self.jobs[*i];
                         let error = (job.state == JobState::Failed).then(|| {
                             let open = self.downloads.open_error.as_deref() == Some(job.id.as_str());
@@ -225,7 +294,7 @@ impl App {
                             let tall = anim::glide(ui.ctx(), id.with("height"), h, anim::SOFT);
                             let r = Rect::from_min_size(origin + vec2(0.0, y), vec2(width, tall));
                             let url = thumbs::url_for(&job.url);
-                            let act = job_card(ui, r, job, &self.cfg, error, &p);
+                            let act = job_card(ui, r, job, &self.cfg, error, first == Some(&job.id), &p);
                             self.thumbs.paint(ui, &self.backend, url.as_deref(), thumb_rect(r), fmt::icon(job));
                             if let Some(a) = act {
                                 action = Some((*i, a));
@@ -235,17 +304,65 @@ impl App {
                     }
                     y += 4.0;
                 }
+                if let Some((i, top)) = lifted {
+                    let job = &self.jobs[i];
+                    // Nearly at once, so that it glides to its place from here.
+                    let top = anim::glide(ui.ctx(), place.with(&job.id), top, 400.0);
+                    let r = Rect::from_min_size(origin + vec2(0.0, top), vec2(width, QUEUED));
+                    ui.painter().add(theme::shadow(&p, 24, 8).as_shape(r, CARD_RADIUS));
+                    job_card(ui, r, job, &self.cfg, None, true, &p);
+                    let url = thumbs::url_for(&job.url);
+                    self.thumbs.paint(ui, &self.backend, url.as_deref(), thumb_rect(r), fmt::icon(job));
+                    ui.painter().rect_stroke(r, CARD_RADIUS, Stroke::new(1.5, p.accent), StrokeKind::Inside);
+                    ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+                    // At the edge of the list, it goes on.
+                    let clip = ui.clip_rect();
+                    let past = pointer.map_or(0.0, |m| (clip.top() + 40.0 - m.y).max(0.0) - (m.y - clip.bottom() + 40.0).max(0.0));
+                    if past != 0.0 {
+                        let dt = ui.input(|i| i.stable_dt).min(0.05);
+                        ui.scroll_with_delta(vec2(0.0, past.clamp(-60.0, 60.0) * 12.0 * dt));
+                        ui.ctx().request_repaint();
+                    }
+                }
                 ui.allocate_rect(Rect::from_min_size(origin, vec2(width, y + 8.0)), Sense::hover());
             });
         });
+        if let Some((id, _)) = held
+            && !ui.ctx().is_being_dragged(card_id(&id))
+        {
+            self.downloads.drag = None;
+            // Not with Escape, and not when it has started meanwhile.
+            if ui.input(|i| i.pointer.any_released())
+                && let Some(before) = dropped
+            {
+                self.move_job(&id, before.as_deref());
+            }
+        }
         if let Some((i, a)) = action {
             let job = self.jobs[i].clone();
             self.on_card(ui.ctx(), &job, a);
         }
     }
 
+    fn move_job(&mut self, id: &str, before: Option<&str>) {
+        let queue = waiting(&self.jobs);
+        let at = queue.iter().position(|q| q == id);
+        if at.is_none_or(|i| queue.get(i + 1).map(String::as_str) == before) {
+            return;
+        }
+        reorder(&mut self.jobs, id, before);
+        self.backend.post(&format!("/api/jobs/{id}/move"), json!({ "before": before }), Reply::Moved);
+    }
+
     fn on_card(&mut self, ctx: &egui::Context, job: &Job, action: Act) {
         match action {
+            Act::Lift(grab) => self.downloads.drag = Some(Drag { id: job.id.clone(), grab }),
+            Act::Next => {
+                let first = waiting(&self.jobs).into_iter().next();
+                reorder(&mut self.jobs, &job.id, first.as_deref().filter(|f| *f != job.id));
+                self.backend.post(&format!("/api/jobs/{}/move", job.id), json!({ "first": true }), Reply::Moved);
+            }
+            Act::Window => self.open_window(&job.id),
             Act::Pause => self.job_action(&job.id, "pause"),
             Act::Resume => self.job_action(&job.id, "resume"),
             Act::Folder => self.job_action(&job.id, "open-folder"),
@@ -328,6 +445,10 @@ impl App {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Act {
+    /// Picked up by the mouse, this far below its top.
+    Lift(f32),
+    Window,
+    Next,
     Pause,
     Resume,
     Folder,
@@ -339,6 +460,12 @@ enum Act {
 }
 
 const PAD: f32 = 12.0;
+/// Height of a waiting download. All are equal, which makes them easy to sort.
+const QUEUED: f32 = 82.0;
+
+fn card_id(job: &str) -> Id {
+    Id::unique(("job", job))
+}
 
 fn thumb_size(card_width: f32) -> egui::Vec2 {
     if card_width < 560.0 { vec2(52.0, 52.0) } else { vec2(104.0, 58.0) }
@@ -355,27 +482,51 @@ fn text_width(card_width: f32) -> f32 {
 fn card_height(job: &Job, error: Option<f32>) -> f32 {
     match job.state {
         JobState::Running | JobState::Paused => 104.0,
-        JobState::Queued => 82.0,
+        JobState::Queued => QUEUED,
         JobState::Done => if job.output_path.is_some() { 92.0 } else { 82.0 },
         JobState::Failed => (64.0 + error.unwrap_or(16.0) + PAD).max(82.0),
     }
 }
 
-fn job_card(ui: &Ui, r: Rect, job: &Job, cfg: &Config, error: Option<std::sync::Arc<egui::Galley>>, p: &Pal) -> Option<Act> {
+fn job_card(ui: &Ui, r: Rect, job: &Job, cfg: &Config, error: Option<std::sync::Arc<egui::Galley>>, first: bool, p: &Pal) -> Option<Act> {
     let mut act = None;
-    let id = Id::unique(("job", &job.id));
+    let id = card_id(&job.id);
     let name = fmt::name(job);
-    let card = ui.interact(r, id, Sense::hover());
+    let queued = job.state == JobState::Queued;
+    // With clicks, a drag only begins once the mouse has moved.
+    let card = ui.interact(r, id, if queued { Sense::click_and_drag() } else { Sense::click() });
+    let unfinished = !job.state.is_terminal();
+    if unfinished && card.double_clicked() {
+        act = Some(Act::Window);
+    }
+    if card.drag_started_by(egui::PointerButton::Primary)
+        && let Some(from) = ui.input(|i| i.pointer.press_origin())
+    {
+        act = Some(Act::Lift(from.y - r.top()));
+    }
     card.widget_info(|| WidgetInfo::labeled(Role::Label, true, &name));
     let hot = ui.ctx().animate_bool(id, ui.rect_contains_pointer(r));
     let line = theme::mix(p.line, p.muted, 0.35 * hot);
     ui.painter().rect(r, CARD_RADIUS, p.bg, Stroke::new(1.0, line), StrokeKind::Inside);
+    if queued {
+        icons::paint(ui, Icon::Grip, pos2(r.left() + 6.5, thumb_rect(r).center().y), 13.0, p.muted.gamma_multiply(0.4 + 0.6 * hot));
+        if card.hovered() {
+            ui.ctx().set_cursor_icon(CursorIcon::Grab);
+        }
+    }
 
     let x = thumb_rect(r).right() + 14.0;
     let right = r.right() - PAD;
 
     // Buttons keep their places: remove is always the last one.
     let mut buttons: Vec<(Icon, &str, Act)> = Vec::new();
+    let waits = job.retry_at.is_some_and(|at| at > mdm_core::now_millis());
+    if queued && (!first || waits) {
+        buttons.push((Icon::Next, "Download next", Act::Next));
+    }
+    if unfinished {
+        buttons.push((Icon::Window, "Open in a window", Act::Window));
+    }
     match job.state {
         JobState::Running | JobState::Queued => buttons.push((Icon::Pause, "Pause", Act::Pause)),
         JobState::Paused => buttons.push((Icon::Play, "Resume", Act::Resume)),
@@ -617,10 +768,36 @@ mod tests {
             jobs.push(fmt::sample(&format!("https://e.com/f{i}.zip"), JobKind::Direct, s));
         }
         let g = grouped(&jobs, Filter::Active, None, "");
-        assert_eq!(g, vec![(JobState::Running, vec![3]), (JobState::Queued, vec![2, 1]), (JobState::Paused, vec![4])]);
+        assert_eq!(g, vec![(JobState::Running, vec![3]), (JobState::Queued, vec![1, 2]), (JobState::Paused, vec![4])]);
+        jobs[1].position = 9;
+        assert_eq!(grouped(&jobs, Filter::Active, None, "")[1], (JobState::Queued, vec![2, 1]), "by place, not by age");
         assert_eq!(grouped(&jobs, Filter::All, None, "F5"), vec![(JobState::Failed, vec![5])]);
         assert_eq!(grouped(&jobs, Filter::All, Some(Category::Audio), ""), vec![]);
         assert_eq!(grouped(&jobs, Filter::Downloaded, Some(Category::Compressed), ""), vec![(JobState::Done, vec![0])]);
+    }
+
+    #[test]
+    fn dropping_between_others() {
+        let queue: Vec<String> = ["a", "b", "c", "d", "e"].map(String::from).into();
+        let to = |shown: &[&str], id| before(&queue, shown, id);
+        assert_eq!(to(&["d", "a", "b", "c", "e"], "d").as_deref(), Some("a"));
+        assert_eq!(to(&["b", "c", "d", "e", "a"], "a"), None, "to the end");
+        // "b" and "d" are hidden by the search.
+        assert_eq!(to(&["c", "a", "e"], "a").as_deref(), Some("e"));
+        assert_eq!(to(&["a", "c", "b"], "b").as_deref(), Some("d"), "right behind the one above");
+        assert_eq!(to(&["a"], "a"), None);
+
+        let mut jobs: Vec<Job> = (0..4).map(|i| fmt::sample(&format!("https://e.com/{i}"), JobKind::Direct, JobState::Queued)).collect();
+        for (i, j) in jobs.iter_mut().enumerate() {
+            (j.id, j.position) = (i.to_string(), 10 - i as i64);
+        }
+        jobs[2].state = JobState::Paused;
+        assert_eq!(waiting(&jobs), ["3", "1", "0"]);
+        reorder(&mut jobs, "0", Some("1"));
+        assert_eq!(waiting(&jobs), ["3", "0", "1"]);
+        reorder(&mut jobs, "3", None);
+        assert_eq!(waiting(&jobs), ["0", "1", "3"]);
+        assert_eq!(jobs[2].position, 8);
     }
 
     #[test]

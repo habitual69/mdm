@@ -6,6 +6,7 @@ description = "mDm desktop app: native egui window, tray icon and floating speed
 
 [dependencies]
 mdm-core = { workspace = true }
+mdm-bins = { workspace = true }
 mdm-server = { workspace = true }
 tokio.workspace = true
 tokio-util.workspace = true
@@ -21,7 +22,7 @@ rfd = "0.18"
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.56"
-windows-sys = { version = "0.61", features = ["Win32_Media_Audio", "Win32_Foundation", "Win32_Graphics_Dwm", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61", features = ["Win32_Media_Audio", "Win32_Foundation", "Win32_Graphics_Dwm", "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 dirs.workspace = true
@@ -35,4 +36,5 @@ tray-icon = "0.29"
 winresource = "0.1"
 
 [dev-dependencies]
+tempfile.workspace = true
 egui_kittest = { version = "0.38.1", features = ["wgpu"] }

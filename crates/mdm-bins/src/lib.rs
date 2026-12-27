@@ -1,5 +1,6 @@
 //! Download + verify engine binaries into mdm's bin dir (no root needed).
 
+pub mod app_update;
 mod pinned;
 mod util;
 
@@ -97,7 +98,7 @@ impl Installer {
         Installer {
             bin_dir,
             http: reqwest::Client::builder()
-                .user_agent("mdm-installer/0.1.0")
+                .user_agent(concat!("mdm-installer/", env!("CARGO_PKG_VERSION")))
                 .connect_timeout(std::time::Duration::from_secs(15))
                 // Per read, not in total: ffmpeg is large and lines are slow.
                 .read_timeout(std::time::Duration::from_secs(60))

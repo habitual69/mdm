@@ -165,7 +165,7 @@ impl Aria2Engine {
                             ..Default::default()
                         },
                     );
-                    return Ok(JobDone { output_path: path, title: job.title.clone() });
+                    return Ok(JobDone { output_path: path, title: job.title.clone(), ..Default::default() });
                 }
                 Step::Paused => {
                     ctx.send_patch(
@@ -236,7 +236,8 @@ fn step(status: &Value) -> Step {
 /// and the network knobs from settings.
 fn job_options(job: &Job, cfg: &Config) -> Value {
     let mut o = json!({
-        "dir": job.output_dir.display().to_string(),
+        "dir": job.work_dir().display().to_string(),
+        "max-download-limit": job.speed_limit.max(0).to_string(),
         "max-connection-per-server": cfg.aria2_connections.clamp(1, 16).to_string(),
         "split": cfg.aria2_splits.clamp(1, 16).to_string(),
         "connect-timeout": cfg.aria2_connect_timeout.clamp(5, 300).to_string(),
@@ -337,9 +338,21 @@ impl Engine for Aria2Engine {
 
         let gid = self.reattach_or_add(&daemon.rpc, &job, &ctx.cfg).await?;
         self.track(&job, &gid, &ctx);
+        // An earlier start of it may have had another one.
+        if let Err(e) = daemon.rpc.limit(&gid, job.speed_limit).await {
+            warn!("job {}: speed limit not applied: {e}", job.short_id());
+        }
         let result = self.follow(&daemon, &job, gid, &ctx).await;
         lock(&self.active_gids).remove(&job.id);
         result
+    }
+
+    async fn set_limit(&self, job: &Job) -> bool {
+        let gid = lock(&self.active_gids).get(&job.id).cloned();
+        match (gid, self.daemon.peek().await) {
+            (Some(gid), Some(daemon)) => daemon.rpc.limit(&gid, job.speed_limit).await.is_ok(),
+            _ => false,
+        }
     }
 
     async fn remove(&self, job: &Job) {

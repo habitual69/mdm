@@ -16,13 +16,20 @@ use reqwest::Method;
 use serde_json::Value;
 use tokio::sync::broadcast::error::RecvError;
 
+use crate::update::{self, Install, Prepared};
+
 /// What an answer from the API is about.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Reply {
     /// Say this when it worked.
     Say(String),
-    Added,
-    Batch { total: usize },
+    Added { request: Value },
+    Batch { requests: Vec<Value> },
+    /// The queue was given another order.
+    Moved,
+    Jobs,
+    /// `asked`: by a click, and not by the clock.
+    Update { asked: bool },
     Playlist { seq: u64 },
     Torrent { path: String },
     Saved,
@@ -31,6 +38,7 @@ pub enum Reply {
     Engine { name: &'static str },
     Extension,
     Browser { name: String },
+    Parts { id: String },
 }
 
 pub enum Msg {
@@ -41,13 +49,18 @@ pub enum Msg {
     Tray(TrayCmd),
     Api(Reply, Result<Value, String>),
     OutputFolder(PathBuf),
+    TempFolder(PathBuf),
     TorrentFile(PathBuf),
     Picture(String, Option<ColorImage>),
+    UpdateProgress(u64, u64),
+    UpdateReady(Result<Prepared, String>),
     ServerStopped,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum TrayCmd {
+    /// The window of this download.
+    Job(String),
     Open,
     Toggle,
     Widget,
@@ -137,6 +150,25 @@ impl Backend {
         self.call(Method::POST, path, body, reply);
     }
 
+    /// Download a new version of mDm. The answer comes as `UpdateReady`.
+    pub fn fetch_update(&self, install: Install, version: String) -> Option<tokio::task::AbortHandle> {
+        let live = self.live.as_ref()?;
+        let (out, proxy) = (self.out.clone(), live.queue.config().proxy);
+        let task = live.rt.spawn(async move {
+            let last = std::sync::atomic::AtomicU64::new(u64::MAX);
+            let progress = |done: u64, total: u64| {
+                // One message for each half percent is enough.
+                let part = done * 200 / total.max(1);
+                if last.swap(part, std::sync::atomic::Ordering::Relaxed) != part {
+                    out.send(Msg::UpdateProgress(done, total));
+                }
+            };
+            let result = update::prepare(install, version, proxy, progress).await;
+            out.send(Msg::UpdateReady(result));
+        });
+        Some(task.abort_handle())
+    }
+
     /// A preview picture from the web, through the proxy of the settings.
     pub fn picture(&self, url: String) {
         let Some(live) = &self.live else { return };
@@ -151,23 +183,28 @@ impl Backend {
     }
 
     pub fn pick_folder(&self, start: PathBuf) {
-        self.dialog(rfd::AsyncFileDialog::new().set_title("Download folder").set_directory(start), true);
+        self.dialog(rfd::AsyncFileDialog::new().set_title("Download folder").set_directory(start), Some(Msg::OutputFolder));
+    }
+
+    pub fn pick_temp_folder(&self, start: PathBuf) {
+        self.dialog(rfd::AsyncFileDialog::new().set_title("Temporary folder").set_directory(start), Some(Msg::TempFolder));
     }
 
     pub fn pick_torrent(&self) {
         let dialog = rfd::AsyncFileDialog::new().set_title("Open a torrent").add_filter("Torrent files", &["torrent"]);
-        self.dialog(dialog, false);
+        self.dialog(dialog, None);
     }
 
-    fn dialog(&self, dialog: rfd::AsyncFileDialog, folder: bool) {
+    /// `folder` makes the message about a folder; without it, a file is chosen.
+    fn dialog(&self, dialog: rfd::AsyncFileDialog, folder: Option<fn(PathBuf) -> Msg>) {
         let Some(live) = &self.live else { return };
         let out = self.out.clone();
         // macOS insists on opening the dialog here, on the main thread.
-        if folder {
+        if let Some(msg) = folder {
             let picked = dialog.pick_folder();
             live.rt.spawn(async move {
                 if let Some(f) = picked.await {
-                    out.send(Msg::OutputFolder(f.path().to_path_buf()));
+                    out.send(msg(f.path().to_path_buf()));
                 }
             });
         } else {
@@ -187,7 +224,8 @@ async fn answer(req: reqwest::RequestBuilder) -> Result<Value, String> {
     })?;
     let status = resp.status();
     let text = resp.text().await.map_err(|e| e.to_string())?;
-    if status.is_success() {
+    // A conflict is a question: is it wanted although it is there already?
+    if status.is_success() || status == reqwest::StatusCode::CONFLICT {
         return Ok(serde_json::from_str(&text).unwrap_or(Value::Null));
     }
     let json = serde_json::from_str::<Value>(&text).ok();
@@ -210,6 +248,7 @@ async fn forward_events(queue: Arc<Queue>, out: Outbox) {
             Ok(Event::JobUpdated { job }) => out.send(Msg::Job(job)),
             Ok(Event::JobRemoved { id }) => out.send(Msg::Removed(id)),
             Ok(Event::QueueIdle) => {}
+            Ok(Event::QueueReordered) => resend = true,
             Err(RecvError::Lagged(_)) => resend = true,
             Err(RecvError::Closed) => return,
         }

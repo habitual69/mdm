@@ -44,6 +44,31 @@ pub async fn listen(addr: &str, client_addr: &str) -> std::io::Result<Listen> {
     mdm_server::bind("127.0.0.1:0").await.map(Listen::On)
 }
 
+/// With the program that the system uses for such files.
+pub fn open_file(path: &std::path::Path) -> std::io::Result<()> {
+    if !path.exists() {
+        return Err(std::io::Error::other("It is not there any more."));
+    }
+    let opener = if cfg!(windows) { "explorer.exe" } else if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+    // explorer.exe only understands backslashes.
+    let path = if cfg!(windows) { path.to_string_lossy().replace('/', "\\").into() } else { path.to_path_buf() };
+    std::process::Command::new(opener).arg(path).spawn().map(drop)
+}
+
+/// Programs with unsaved work can still say no.
+pub fn turn_off() {
+    let (program, args): (&str, &[&str]) = if cfg!(windows) {
+        ("shutdown.exe", &["/s", "/t", "0"])
+    } else if cfg!(target_os = "macos") {
+        ("osascript", &["-e", "tell application \"System Events\" to shut down"])
+    } else {
+        ("systemctl", &["poweroff"])
+    };
+    if let Err(e) = std::process::Command::new(program).args(args).spawn() {
+        tracing::error!("the computer does not turn off: {e}");
+    }
+}
+
 /// eframe shows the window for a moment before it can be hidden again. Keeps it
 /// off the screen meanwhile, when mDm starts in the tray.
 #[cfg(windows)]
@@ -61,8 +86,8 @@ pub fn cloak(window: &impl eframe::wgpu::rwh::HasWindowHandle, on: bool) {
 pub fn cloak<T>(_window: &T, _on: bool) {}
 
 /// Takes the invisible title bar, border and shadow off the speed widget, whose
-/// own shape is round: Windows would draw them around its rectangle. False while
-/// the window is not there.
+/// own shape is round: Windows would draw them around its rectangle. It also
+/// gets no button in the taskbar. False while the window is not there.
 #[cfg(windows)]
 pub fn plain_window(title: &str) -> bool {
     use windows_sys::Win32::Graphics::Dwm::{
@@ -70,10 +95,11 @@ pub fn plain_window(title: &str) -> bool {
         DwmSetWindowAttribute,
     };
     use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+    use windows_sys::Win32::UI::Shell::SetWindowSubclass;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        FindWindowExW, GWL_STYLE, GetWindowThreadProcessId, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-        SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowLongW, SetWindowPos, WS_CLIPCHILDREN,
-        WS_CLIPSIBLINGS, WS_POPUP, WS_VISIBLE,
+        FindWindowExW, GWL_EXSTYLE, GWL_STYLE, GetWindowLongW, GetWindowThreadProcessId, SW_HIDE,
+        SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+        SetWindowLongW, SetWindowPos, ShowWindow,
     };
     let title: Vec<u16> = title.encode_utf16().chain([0]).collect();
     let mut hwnd = std::ptr::null_mut();
@@ -99,14 +125,68 @@ pub fn plain_window(title: &str) -> bool {
         // SAFETY: each attribute is a 4-byte number, and the window is ours.
         unsafe { DwmSetWindowAttribute(hwnd, attribute as u32, (&raw const value).cast(), 4) };
     }
-    let style = WS_POPUP | WS_VISIBLE | WS_CLIPCHILDREN | WS_CLIPSIBLINGS;
     let keep = SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED;
-    // SAFETY: the window is ours and belongs to this thread.
+    // SAFETY: the window is ours and belongs to this thread; `frameless` has the
+    // required signature, needs no data and lives as long as the program.
     unsafe {
-        SetWindowLongW(hwnd, GWL_STYLE, style as i32);
+        if SetWindowSubclass(hwnd, Some(frameless), 1, 0) == 0 {
+            return false;
+        }
+        // The taskbar only looks at the style when a window appears.
+        ShowWindow(hwnd, SW_HIDE);
+        // `frameless` corrects both on their way in.
+        for index in [GWL_STYLE, GWL_EXSTYLE] {
+            SetWindowLongW(hwnd, index, GetWindowLongW(hwnd, index));
+        }
         SetWindowPos(hwnd, std::ptr::null_mut(), 0, 0, 0, 0, keep);
+        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
     }
     true
+}
+
+/// Answers for the speed widget before winit does. winit gives every window
+/// without decorations a shadow, for which it moves the content down by one
+/// pixel, and Windows fills the row above it with a white line.
+#[cfg(windows)]
+unsafe extern "system" fn frameless(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    msg: u32,
+    wparam: usize,
+    lparam: isize,
+    id: usize,
+    _data: usize,
+) -> isize {
+    use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GWL_EXSTYLE, GWL_STYLE, STYLESTRUCT, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCDESTROY, WM_NCPAINT,
+        WM_STYLECHANGING, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+        WS_EX_WINDOWEDGE, WS_POPUP, WS_VISIBLE,
+    };
+    let mut lparam = lparam;
+    match msg {
+        // The content takes the whole window, and there is no frame to paint.
+        WM_NCCALCSIZE | WM_NCPAINT => return 0,
+        // "Do not paint the title bar"; winit still learns about the focus.
+        WM_NCACTIVATE => lparam = -1,
+        // winit writes its own styles whenever something about the window changes.
+        WM_STYLECHANGING => {
+            // SAFETY: with this message, `lparam` points to a STYLESTRUCT that may be changed.
+            let style = unsafe { &mut *(lparam as *mut STYLESTRUCT) };
+            // The index is a negative number of 32 bits.
+            match wparam as i32 {
+                GWL_STYLE => style.styleNew = (style.styleNew & WS_VISIBLE) | WS_POPUP | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
+                GWL_EXSTYLE => style.styleNew = (style.styleNew & !(WS_EX_APPWINDOW | WS_EX_WINDOWEDGE)) | WS_EX_TOOLWINDOW,
+                _ => {}
+            }
+        }
+        // SAFETY: takes off what `plain_window` put on, from the same thread.
+        WM_NCDESTROY => unsafe {
+            RemoveWindowSubclass(hwnd, Some(frameless), id);
+        },
+        _ => {}
+    }
+    // SAFETY: passes on the message that this procedure was called with.
+    unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
 }
 
 #[cfg(not(windows))]
@@ -131,8 +211,7 @@ pub fn wants_motion() -> bool {
 
 /// Executable used in the login autostart entry. For AppImages, `current_exe`
 /// points at the temporary mount, so prefer the real AppImage file.
-#[cfg(any(windows, target_os = "linux"))]
-fn launch_executable() -> std::path::PathBuf {
+pub fn launch_executable() -> std::path::PathBuf {
     if let Some(appimage) = std::env::var_os("APPIMAGE")
         && !appimage.is_empty() {
             return std::path::PathBuf::from(appimage);

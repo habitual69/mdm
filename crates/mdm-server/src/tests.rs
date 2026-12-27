@@ -48,6 +48,7 @@ struct Server {
     http: Client,
     shutdown: CancellationToken,
     queue: Arc<Queue>,
+    state: AppState,
 }
 
 impl Server {
@@ -67,7 +68,12 @@ impl Server {
     }
 }
 
+/// A starting queue clears away the cookies of jobs that it does not know, and
+/// all servers here share one folder. Whoever holds this keeps others from starting.
+static STARTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 async fn server() -> Server {
+    let _start = STARTS.lock().await;
     let dir = DATA.join(format!("q{:?}", std::thread::current().id()).replace(['(', ')'], ""));
     std::fs::create_dir_all(&dir).unwrap();
     let db = mdm_core::Db::open(&dir.join("queue.sqlite3")).unwrap();
@@ -81,10 +87,11 @@ async fn server() -> Server {
     let addr = listener.local_addr().unwrap();
     let shutdown = CancellationToken::new();
     let access = auth::Access::new(TOKEN.into(), addr.ip());
-    let app = router(AppState::new(queue.clone(), None, access, shutdown.clone()));
+    let state = AppState::new(queue.clone(), None, access, shutdown.clone());
+    let app = router(state.clone());
     tokio::spawn(async move { axum::serve(listener, app).await });
     let http = Client::builder().no_proxy().build().unwrap();
-    Server { addr: addr.to_string(), http, shutdown, queue }
+    Server { addr: addr.to_string(), http, shutdown, queue, state }
 }
 
 #[tokio::test]
@@ -99,6 +106,10 @@ async fn every_api_route_needs_the_token() {
         (Method::POST, "/api/jobs/pause-all"),
         (Method::DELETE, "/api/jobs/x"),
         (Method::POST, "/api/jobs/x/open-folder"),
+        (Method::POST, "/api/jobs/x/move"),
+        (Method::POST, "/api/jobs/x/limit"),
+        (Method::GET, "/api/jobs/x/parts"),
+        (Method::GET, "/api/app/update"),
         (Method::GET, "/api/events"),
         (Method::POST, "/api/media-info"),
         (Method::POST, "/api/torrent-info"),
@@ -233,6 +244,7 @@ async fn jobs_can_be_filtered_and_paged() {
 #[tokio::test]
 async fn cookies_live_and_die_with_their_job() {
     let s = server().await;
+    let _alone = STARTS.lock().await;
     let add = async |url: &str| {
         let job = s
             .add(json!({ "url": url, "kind": "video", "cookies": "# Netscape HTTP Cookie File\nsecret" }))
@@ -288,6 +300,24 @@ async fn parallel_config_updates_all_survive() {
     assert_eq!(s.queue.config().ytdlp_cookies_from_browser, "firefox");
     put(json!({ "proxy": null })).await.unwrap();
     assert_eq!(s.queue.config().proxy, None);
+
+    // Here and not in a test of its own: all servers write the same file.
+    let temp = DATA.join("a folder for halves");
+    put(json!({ "temp_dir": temp, "progress_window": false })).await.unwrap();
+    assert_eq!(s.queue.config().temp_dir.as_deref(), Some(&*temp));
+    assert!(temp.is_dir() && !s.queue.config().progress_window);
+    assert_eq!(put(json!({ "temp_dir": "half/a/path" })).await.unwrap().status(), Code::BAD_REQUEST);
+    put(json!({ "temp_dir": null })).await.unwrap();
+    assert_eq!(s.queue.config().temp_dir, None);
+    let _ = std::fs::remove_dir_all(&temp);
+    put(json!({ "check_updates": false })).await.unwrap();
+    assert!(!s.queue.config().check_updates);
+    for shape in mdm_core::WIDGET_SHAPES {
+        put(json!({ "widget_shape": shape })).await.unwrap();
+        put(json!({ "widget_shape": "nonsense" })).await.unwrap();
+        assert_eq!(s.queue.config().widget_shape, shape);
+        assert!(include_str!("../ui/index.html").contains(&format!("data-shape=\"{shape}\"")), "{shape}");
+    }
 }
 
 #[tokio::test]
@@ -367,4 +397,93 @@ fn config_update_distinguishes_null_from_missing() {
         serde_json::from_str(r#"{"speed_limit":"5M","proxy":"http://127.0.0.1:8080"}"#).unwrap();
     assert_eq!(set.speed_limit, Some(Some("5M".into())));
     assert_eq!(set.proxy, Some(Some("http://127.0.0.1:8080".into())));
+}
+
+#[tokio::test]
+async fn waiting_downloads_change_places() {
+    let s = server().await;
+    // Two run at a time, so the others wait.
+    let mut ids = Vec::new();
+    for i in 0..5 {
+        let job = s.add(json!({ "url": format!("https://a.example/{i}.zip") })).await;
+        ids.push(job["id"].as_str().unwrap().to_string());
+    }
+    while s.queue.db().count_running().unwrap() < 2 {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let order = || {
+        let mut jobs = s.queue.list(Some(&[JobState::Queued])).unwrap();
+        jobs.sort_by_key(|j| j.position);
+        jobs.into_iter().map(|j| ids.iter().position(|i| *i == j.id).unwrap()).collect::<Vec<_>>()
+    };
+    assert_eq!(order(), [2, 3, 4]);
+    let mut events = s.queue.subscribe_events();
+    let place = async |i: usize, body: Value| {
+        s.send(Method::POST, &format!("/api/jobs/{}/move", ids[i]), body).send().await.unwrap().status()
+    };
+    assert_eq!(place(4, json!({ "first": true })).await, Code::OK);
+    assert!(matches!(events.try_recv(), Ok(Event::QueueReordered)));
+    assert_eq!(order(), [4, 2, 3]);
+    assert_eq!(place(4, json!({ "before": ids[3] })).await, Code::OK);
+    assert_eq!(order(), [2, 4, 3]);
+    assert_eq!(place(2, json!({})).await, Code::OK);
+    assert_eq!(order(), [4, 3, 2]);
+    assert_eq!(place(0, json!({ "first": true })).await, Code::BAD_REQUEST, "runs already");
+    assert_eq!(order(), [4, 3, 2]);
+}
+
+#[tokio::test]
+async fn one_download_has_a_limit_and_parts() {
+    let s = server().await;
+    let job = s.add(json!({ "url": "https://e.com/big.zip", "kind": "direct", "paused": true })).await;
+    let path = |end: &str| format!("/api/jobs/{}/{end}", job["id"].as_str().unwrap());
+    let limit = async |speed: i64| s.send(Method::POST, &path("limit"), json!({ "speed": speed })).send().await.unwrap().status();
+    assert_eq!((limit(5000).await, limit(-5).await), (Code::OK, Code::BAD_REQUEST));
+    let parts = async || s.get(&path("parts")).send().await.unwrap().json::<Value>().await.unwrap();
+    assert_eq!(parts().await, Value::Null);
+
+    // Version, extension, no hash, pieces of 1 KB, 4 KB in all, nothing sent,
+    // the first two pieces, none on its way.
+    let mut notes = vec![0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 0];
+    notes.extend(4096u64.to_be_bytes());
+    notes.extend([0; 8]);
+    notes.extend([0, 0, 0, 1, 0b1100_0000, 0, 0, 0, 0]);
+    let temp = std::path::PathBuf::from(job["temp_dir"].as_str().unwrap());
+    std::fs::write(temp.join("big.zip.aria2"), notes).unwrap();
+    let v = parts().await;
+    assert_eq!((&v["file"], &v["total"], &v["stripes"][119], &v["stripes"][120]), (&json!("big.zip"), &json!(4096), &json!(100), &json!(0)));
+    let v: Value = s.get(&path("")[..path("").len() - 1]).send().await.unwrap().json().await.unwrap();
+    assert_eq!(v["speed_limit"], 5000);
+}
+
+#[tokio::test]
+async fn duplicates_are_reported_to_those_who_ask() {
+    let s = server().await;
+    let job = s.add(json!({ "url": "https://youtu.be/dQw4w9WgXcQ", "check_duplicate": true })).await;
+    let same = json!({ "url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ", "check_duplicate": true });
+    let r = s.send(Method::POST, "/api/jobs", same.clone()).send().await.unwrap();
+    assert_eq!(r.status(), Code::CONFLICT);
+    let v: Value = r.json().await.unwrap();
+    assert_eq!(v["duplicate"]["id"], job["id"]);
+    assert!(v["error"].is_string());
+    let batch = json!({ "jobs": [{ "url": "https://youtu.be/aqz-KE-bpKQ", "check_duplicate": true }, same, { "url": "file:///x" }] });
+    let v: Value = s.send(Method::POST, "/api/jobs/batch", batch).send().await.unwrap().json().await.unwrap();
+    assert_eq!((&v["added"], &v["duplicates"]), (&json!(1), &json!([1])));
+    assert_eq!(v["errors"].as_array().unwrap().len(), 1);
+    // Older clients and scripts are not stopped.
+    s.add(json!({ "url": "https://youtu.be/dQw4w9WgXcQ" })).await;
+}
+
+#[tokio::test]
+async fn a_new_version_is_announced() {
+    let s = server().await;
+    let set = async |version: &str| {
+        let release = Release { version: version.into(), notes: "- News".into(), page: "https://e.com".into() };
+        *s.state.release.lock().await = Some((std::time::Instant::now(), release));
+        s.get("/api/app/update").send().await.unwrap().json::<Value>().await.unwrap()
+    };
+    let v = set("999.0.0").await;
+    assert_eq!((&v["available"], &v["version"], &v["notes"]), (&json!(true), &json!("999.0.0"), &json!("- News")));
+    assert_eq!(v["current"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(set(env!("CARGO_PKG_VERSION")).await["available"], false);
 }

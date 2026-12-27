@@ -29,6 +29,8 @@ macro_rules! icons {
 icons! {
     Home = r##"<path d="M3.5 10.5 12 3.5l8.5 7M6 9v11h12V9"/>"##;
     Download = r##"<path d="M12 4v10m-4.5-4 4.5 4.5L16.5 10M5 19.5h14"/>"##;
+    Next = r##"<path d="M5 4.5h14M12 20V8.5m-5 5 5-5 5 5"/>"##;
+    Grip = r##"<g fill="#fff" stroke="none"><circle cx="9" cy="5" r="1.7"/><circle cx="15" cy="5" r="1.7"/><circle cx="9" cy="12" r="1.7"/><circle cx="15" cy="12" r="1.7"/><circle cx="9" cy="19" r="1.7"/><circle cx="15" cy="19" r="1.7"/></g>"##;
     Down = r##"<path d="M12 5v14m-6-6 6 6 6-6"/>"##;
     Up = r##"<path d="M12 19V5m-6 6 6-6 6 6"/>"##;
     Video = r##"<rect x="3.5" y="5" width="17" height="14" rx="3"/><path d="M10.5 9.2 14.8 12l-4.3 2.8z" fill="#fff" stroke="none"/>"##;
@@ -52,6 +54,9 @@ icons! {
     Pause = r##"<path d="M8.5 5.5v13M15.5 5.5v13" stroke-width="2.4"/>"##;
     Retry = r##"<path d="M4.5 12a7.5 7.5 0 1 0 2.3-5.4L4.5 9M4.5 4.5V9H9"/>"##;
     Trash = r##"<path d="M4.5 6.5h15M9.5 6.5V4h5v2.5M6.5 6.5l.8 13.5h9.4l.8-13.5M10 10.5v5.5M14 10.5v5.5"/>"##;
+    Tray = r##"<path d="M12 3.5v9.5m-4-4 4 4 4-4M4 14.5v3.5A2.5 2.5 0 0 0 6.5 20.5h11a2.5 2.5 0 0 0 2.5-2.5v-3.5"/>"##;
+    Window = r##"<rect x="3.5" y="4.5" width="17" height="15" rx="3"/><path d="M3.5 9h17M7.5 14.5h9"/>"##;
+    Power = r##"<path d="M12 3.5v8M7.2 6.2a7.5 7.5 0 1 0 9.6 0"/>"##;
     Copy = r##"<rect x="8.5" y="8.5" width="12" height="12" rx="2.5"/><path d="M15.5 8.5V6A2.5 2.5 0 0 0 13 3.5H6A2.5 2.5 0 0 0 3.5 6v7A2.5 2.5 0 0 0 6 15.5h2.5"/>"##;
     External = r##"<path d="M18 13.5V18a2.5 2.5 0 0 1-2.5 2.5H6A2.5 2.5 0 0 1 3.5 18V8.5A2.5 2.5 0 0 1 6 6h4.5M14.5 3.5h6v6M10.5 13.5l10-10"/>"##;
     Close = r##"<path d="M6 6l12 12M18 6 6 18"/>"##;

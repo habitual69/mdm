@@ -38,6 +38,7 @@
     let sending = false;
     let ready = false;
     let defaultDir = "";
+    let had = null; // the download that is there already
     let title = params.title || "";
     let name = params.filename || (torrent ? safeDecode(/[?&]dn=([^&]*)/.exec(url)?.[1] || "").replace(/\+/g, " ") : "") || nameFromUrl(url);
     let size = Number(params.size) || 0;
@@ -69,6 +70,7 @@
     const folder = h("input", { id: "folder", class: "field", type: "text", spellcheck: "false", placeholder: "Folder from the app's settings" });
     const ask = h("input", { id: "ask", type: "checkbox", role: "switch", checked: true });
     const status = h("div", { class: "status", role: "status" }, h("span", { class: "dot" }), h("span", { class: "status-text" }, "Connecting…"));
+    const show = h("button", { type: "button", class: "button", hidden: true }, "Show in folder");
     const cancel = h("button", { type: "button", class: "button ghost" }, "Cancel");
     const later = h("button", { type: "button", class: "button", title: "Add it without starting" }, "Later");
     const startText = h("span", {}, "Download");
@@ -88,7 +90,7 @@
         h("div", { class: "row" }, h("label", { class: "label", for: "folder" }, "Save to"), folder),
         h("label", { class: "row switch-row", for: "ask" }, h("span", {}, "Ask before every download"), h("span", { class: "switch" }, ask, h("span", { class: "knob" }))),
       ),
-      h("footer", {}, status, cancel, later, start),
+      h("footer", {}, status, cancel, show, later, start),
     );
 
     // --- state to screen --------------------------------------------------------
@@ -122,6 +124,19 @@
       status.className = `status ${state}`;
       status.lastChild.textContent = text;
       status.title = text;
+    }
+
+    /// Without a download: back to normal, since something else was chosen.
+    function drawKnown(known, text) {
+      if (!known && !had) return;
+      had = known;
+      later.hidden = !!known;
+      show.hidden = !known?.finished;
+      start.hidden = !!known && !known.finished;
+      cancel.textContent = known ? "Close" : "Cancel";
+      startText.textContent = known ? "Download again" : "Download";
+      if (known) say("", text);
+      else say(ready ? "good" : "bad", ready ? "Ready" : "mDm is not running. Please start it.");
     }
 
     const chosen = () => (kind === "video" ? QUALITIES.find((q) => q.id === quality.value) : null);
@@ -161,7 +176,7 @@
     }
 
     async function submit(paused) {
-      if (destroyed || sending || !ready) return;
+      if (destroyed || sending || !ready || (had && !had.finished)) return;
       sending = true;
       start.disabled = later.disabled = true;
       startText.textContent = paused ? "Download" : "Adding…";
@@ -180,13 +195,15 @@
           named: isFile() && nameEdited,
           output_dir: dir && dir !== defaultDir ? dir : undefined,
           downloadLater: paused,
+          check: !had,
         },
       });
       sending = false;
       if (destroyed) return;
       if (res?.ok) return onClose((isFile() && title) || fileTitle.textContent);
-      startText.textContent = "Download";
+      startText.textContent = had ? "Download again" : "Download";
       start.disabled = later.disabled = !ready;
+      if (res?.duplicate) return drawKnown(res.duplicate, res.error);
       say("bad", res?.error || "The extension was updated. Please reload this page.");
     }
 
@@ -237,11 +254,15 @@
       input.addEventListener("change", () => {
         kind = input.value;
         kindChosen = true;
+        drawKnown(null);
         draw();
         probeSize();
       }),
     );
-    quality.addEventListener("change", probeSize);
+    quality.addEventListener("change", () => {
+      drawKnown(null);
+      probeSize();
+    });
     nameInput.addEventListener("input", () => {
       nameEdited = true;
       fileIcon.replaceChildren(icon(doc, groupOf(nameInput.value) || "file"));
@@ -252,6 +273,12 @@
     copy.addEventListener("click", copyLink);
     start.addEventListener("click", () => submit(false));
     later.addEventListener("click", () => submit(true));
+    show.addEventListener("click", async () => {
+      const res = await send({ action: "SHOW_FILE", id: had.id });
+      if (destroyed) return;
+      if (res?.ok) onClose();
+      else say("bad", res?.error || "mDm did not answer.");
+    });
     cancel.addEventListener("click", () => onClose());
     close.addEventListener("click", () => onClose());
 

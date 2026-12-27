@@ -139,6 +139,12 @@ impl Aria2Rpc {
         self.call("aria2.changeGlobalOption", vec![opts]).await.map(drop)
     }
 
+    /// Bytes per second for one download, 0 for no limit.
+    pub async fn limit(&self, gid: &str, speed: i64) -> Result<(), RpcError> {
+        let opts = json!({ "max-download-limit": speed.to_string() });
+        self.call("aria2.changeOption", vec![json!(gid), opts]).await.map(drop)
+    }
+
     pub async fn save_session(&self) -> Result<(), RpcError> {
         self.call("aria2.saveSession", vec![]).await.map(drop)
     }

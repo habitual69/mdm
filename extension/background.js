@@ -527,7 +527,7 @@ async function getNetscapeCookiesForUrl(url) {
   }
 }
 
-async function sendDownloadToMdm({ url, kind, format, title, named, output_dir, downloadLater }) {
+async function sendDownloadToMdm({ url, kind, format, title, named, output_dir, downloadLater, check }) {
   url = String(url || "").trim();
   if (!isDownloadUrl(url)) return { ok: false, error: "This link cannot be downloaded." };
   if (!(await checkMdmHealth()).connected) return { ok: false, error: OFFLINE_ERROR };
@@ -547,8 +547,14 @@ async function sendDownloadToMdm({ url, kind, format, title, named, output_dir, 
         cookies: (kind !== "direct" && (await getNetscapeCookiesForUrl(url))) || undefined,
         output_dir: output_dir || undefined,
         paused: !!downloadLater,
+        check_duplicate: !!check,
       },
     });
+    if (res.status === 409) {
+      const { id, state } = (await res.json()).duplicate;
+      const finished = state === "done";
+      return { ok: false, duplicate: { id, finished }, error: finished ? "You already have this file." : "This is already in your downloads." };
+    }
     if (res.ok) return { ok: true, job: await res.json() };
     return { ok: false, error: (await res.text()) || `HTTP ${res.status}` };
   } catch (err) {
@@ -832,6 +838,12 @@ const PAGE_ACTIONS = {
     }),
   INTERCEPT_LINK_CLICK: (req, sender) => downloadLink(req.payload || {}, sender.tab),
   SEND_TO_MDM: (req) => sendDownloadToMdm(req.payload || {}),
+  // Only for a file that the answer to SEND_TO_MDM has named.
+  SHOW_FILE: async (req) => {
+    if (!/^[\w-]+$/.test(req.id)) return { ok: false };
+    const res = await mdmFetch(`/api/jobs/${req.id}/open-folder`, { method: "POST" });
+    return { ok: res.ok, error: res.ok ? undefined : "The file was not found." };
+  },
   CHECK_STATUS: () => checkMdmHealth(),
   GET_CONFIG: async () => {
     const res = await mdmFetch("/api/config");

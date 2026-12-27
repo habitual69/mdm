@@ -49,6 +49,37 @@ SetCompressor /SOLID lzma
 !insertmacro MUI_LANGUAGE "English"
 
 ; ---------------------------------------------------------------------------
+; mDm updates itself with "/S /UPDATE /D=<folder>": without questions, and it
+; opens again in the end, whether or not that worked.
+; ---------------------------------------------------------------------------
+Var IsUpdate
+
+Function .onInit
+    StrCpy $IsUpdate 0
+    ${GetParameters} $0
+    ClearErrors
+    ${GetOptions} $0 "/UPDATE" $1
+    ${IfNot} ${Errors}
+        StrCpy $IsUpdate 1
+    ${EndIf}
+FunctionEnd
+
+Function OpenAfterUpdate
+    ${If} $IsUpdate = 1
+    ${AndIf} ${FileExists} "$INSTDIR\${MAIN_EXE}"
+        Exec '"$INSTDIR\${MAIN_EXE}"'
+    ${EndIf}
+FunctionEnd
+
+Function .onInstSuccess
+    Call OpenAfterUpdate
+FunctionEnd
+
+Function .onInstFailed
+    Call OpenAfterUpdate
+FunctionEnd
+
+; ---------------------------------------------------------------------------
 ; Helper function to open extension folder on completion if requested
 ; ---------------------------------------------------------------------------
 Function OpenExtensionFolder
@@ -76,6 +107,11 @@ FunctionEnd
 Section "MainSection" SEC01
     SetShellVarContext current
 
+    ; mDm has started this and is about to end. Stopping it earlier would also
+    ; stop its child: this installer.
+    ${If} $IsUpdate = 1
+        Sleep 2000
+    ${EndIf}
     !insertmacro StopRunning
 
     SetOutPath "$INSTDIR"
@@ -109,7 +145,10 @@ Section "MainSection" SEC01
     CreateShortcut "$SMPROGRAMS\${PRODUCT_NAME}\Uninstall ${PRODUCT_NAME}.lnk" "$INSTDIR\uninstall.exe" "" "$INSTDIR\uninstall.exe" 0
 
     ; 5. Create Desktop Shortcut
-    CreateShortcut "$DESKTOP\${PRODUCT_NAME}.lnk" "$INSTDIR\${MAIN_EXE}" "" "$INSTDIR\app-icon.ico" 0
+    ; (an update does not bring back one that was deleted)
+    ${If} $IsUpdate = 0
+        CreateShortcut "$DESKTOP\${PRODUCT_NAME}.lnk" "$INSTDIR\${MAIN_EXE}" "" "$INSTDIR\app-icon.ico" 0
+    ${EndIf}
 
     ; 6. Write Registry entries for Add/Remove Programs
     WriteRegStr HKCU "Software\mDm" "InstallDir" "$INSTDIR"
