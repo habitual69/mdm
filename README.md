@@ -177,7 +177,7 @@ Download the latest release for your platform from the **[GitHub Releases](https
 ### macOS (Apple Silicon)
 
 #### Option 1: Disk Image (.dmg)
-1. Download `mDm Media Download Manager_<version>_aarch64.dmg`.
+1. Download `mDm_<version>_arm64.dmg`.
 2. Open the .dmg and drag mDm into Applications.
 3. First launch: right-click the app and choose **Open**. The build is unsigned, so macOS Gatekeeper blocks a plain double-click the first time.
 
@@ -192,17 +192,17 @@ Download the latest release for your platform from the **[GitHub Releases](https
 #### Option 1: Debian / Ubuntu Package (.deb)
 ```bash
 # Download and install the .deb package
-sudo dpkg -i "mDm Media Download Manager_<version>_amd64.deb"
+sudo dpkg -i "mDm_<version>_amd64.deb"
 
 # Or install with apt to automatically resolve any system dependencies
-sudo apt-get install ./"mDm Media Download Manager_<version>_amd64.deb"
+sudo apt-get install ./"mDm_<version>_amd64.deb"
 ```
 
 #### Option 2: Universal AppImage
 ```bash
 # Make the AppImage executable and launch
-chmod +x "mDm Media Download Manager_<version>_amd64.AppImage"
-./"mDm Media Download Manager_<version>_amd64.AppImage"
+chmod +x "mDm_<version>_amd64.AppImage"
+./"mDm_<version>_amd64.AppImage"
 ```
 
 #### Option 3: Standalone Tarball (CLI / Desktop)
