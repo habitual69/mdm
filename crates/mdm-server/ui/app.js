@@ -2174,7 +2174,7 @@ async function loadExtensionStatus() {
 
     if (badgeEl) {
       if (data.folder_exists && data.manifest_exists) {
-        badgeEl.textContent = `v${data.version || "0.2.0"} (Bundled & Ready)`;
+        badgeEl.textContent = `v${data.version || "0.2.1"} (Bundled & Ready)`;
         badgeEl.className = "ext-version-badge ready";
       } else {
         badgeEl.textContent = "Not Located";

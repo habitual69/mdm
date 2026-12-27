@@ -152,6 +152,60 @@
     return svg;
   }
 
+  // --- the accent colour of the app --------------------------------------------
+  // The same rules as in the app: fills are exactly the chosen colour, text in
+  // it moves towards black or white until it can be read.
+
+  const parseHex = (text) => {
+    const hex = /^#([0-9a-f]{6})$/i.exec(String(text || "").replace(/^#(.)(.)(.)$/, "#$1$1$2$2$3$3"))?.[1];
+    return hex ? [0, 2, 4].map((i) => parseInt(hex.slice(i, i + 2), 16)) : null;
+  };
+  const toHex = (rgb) => "#" + rgb.map((v) => v.toString(16).padStart(2, "0")).join("");
+
+  function luminance(rgb) {
+    const [r, g, b] = rgb.map((v) => (v / 255 <= 0.04045 ? v / 255 / 12.92 : ((v / 255 + 0.055) / 1.055) ** 2.4));
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  }
+
+  function contrast(a, b) {
+    const [low, high] = [luminance(a), luminance(b)].sort((x, y) => x - y);
+    return (high + 0.05) / (low + 0.05);
+  }
+
+  function readable(rgb, background) {
+    const end = luminance(background) > 0.4 ? 0 : 255;
+    for (let i = 0; i < 20; i += 1) {
+      const mixed = rgb.map((v) => Math.round(v + ((end - v) * i) / 20));
+      if (contrast(mixed, background) >= 4.5) return mixed;
+    }
+    return [end, end, end];
+  }
+
+  /// To stand behind dialog.css, popup.css or content.css; "" if it is no colour.
+  function accentCss(color) {
+    const accent = parseHex(color);
+    if (!accent) return "";
+    const ink = [0x14, 0x18, 0x20];
+    const white = [255, 255, 255];
+    // The backgrounds with the least contrast that text is put on.
+    const onDark = toHex(readable(accent, [0x24, 0x2b, 0x37]));
+    const onLight = toHex(readable(accent, [0xe8, 0xed, 0xf3]));
+    const onAccent = toHex(contrast(ink, accent) >= contrast(white, accent) ? ink : white);
+    return `
+:host, :root { --accent: ${toHex(accent)}; --accent-text: ${onDark}; --accent-on-dark: ${onDark}; --on-accent: ${onAccent}; }
+@media (prefers-color-scheme: light) { :host, :root { --accent-text: ${onLight}; } }
+`;
+  }
+
+  /// For the extension's own windows: the last known colour at once, then the app's.
+  async function useAccent(doc) {
+    const style = doc.head.appendChild(doc.createElement("style"));
+    const { accent } = await chrome.storage.local.get("accent");
+    style.textContent = accentCss(accent);
+    const res = await chrome.runtime.sendMessage({ action: "GET_ACCENT" }).catch(() => null);
+    if (res?.accent) style.textContent = accentCss(res.accent);
+  }
+
   /// el("button", { class: "x", onclick: fn }, "text", child)
   function maker(doc) {
     return (tag, attrs, ...children) => {
@@ -168,6 +222,6 @@
 
   scope.Mdm = {
     DEFAULTS, DEFAULT_EXTENSIONS, QUALITIES, onSite, isMediaSite, parseExtensions, safeDecode,
-    nameFromUrl, extensionOf, groupOf, fmtBytes, icon, mascot, maker,
+    nameFromUrl, extensionOf, groupOf, fmtBytes, icon, mascot, maker, accentCss, useAccent,
   };
 })(globalThis);

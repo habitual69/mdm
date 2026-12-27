@@ -214,6 +214,52 @@ test("what is there already is only added again when it is meant", async () => {
   assert.equal(calls.requests.length, n);
 });
 
+test("the colour is the one of the app", async () => {
+  let color = "#3b82f6";
+  let running = true;
+  const app = mdm((_method, path) => path === "/api/config" && [200, { output_dir: "D:/dl", accent_color: color }]);
+  const server = (method, path, init) => {
+    if (path.startsWith("chrome-extension:")) return [200, "/* css */"];
+    return running ? app(method, path, init) : null;
+  };
+  const { chrome, send } = background({ server });
+  const css = async (file) => (await send({ action: "GET_STYLE", file })).css;
+  assert.match(await css("dialog.css"), /^\/\* css \*\/[^]*--accent: #3b82f6;/);
+  assert.match(await css("content.css"), /--accent: #3b82f6;/);
+  color = "#10b981";
+  assert.match(await css("dialog.css"), /--accent: #10b981;/, "changed in the app meanwhile");
+  running = false;
+  assert.match(await css("dialog.css"), /--accent: #10b981;/, "still known");
+  assert.equal(chrome.storage.local.data.accent, "#10b981");
+  // Restarted without the app; only its own windows may ask directly.
+  const later = background({ server, local: { accent: "#10b981" } });
+  const own = { url: "chrome-extension://mdm-extension/popup.html" };
+  assert.equal((await later.send({ action: "GET_ACCENT" }, own)).accent, "#10b981");
+  assert.equal(await later.send({ action: "GET_ACCENT" }), undefined);
+  // Nothing else than a colour gets into the style sheet.
+  running = true;
+  color = "red;} * { display: none";
+  assert.match(await css("dialog.css"), /--accent: #10b981;/);
+});
+
+test("text in the accent colour can be read", () => {
+  const { sandbox } = background();
+  const { accentCss } = sandbox.Mdm;
+  const light = (hex) => {
+    const [r, g, b] = [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16) / 255).map((v) => (v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4));
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b + 0.05;
+  };
+  const contrast = (a, b) => Math.max(light(a), light(b)) / Math.min(light(a), light(b));
+  for (const color of ["#e8934a", "#3b82f6", "#000000", "#ffffff", "#ffff00", "#0000ff", "#7f7f7f", "#abc"]) {
+    const [dark, bright] = [...accentCss(color).matchAll(/--accent-text: (#\w{6})/g)].map((m) => m[1]);
+    const accent = /--accent: (#\w{6})/.exec(accentCss(color))[1];
+    const on = /--on-accent: (#\w{6})/.exec(accentCss(color))[1];
+    assert.ok(contrast(dark, "#1b202a") >= 4.5 && contrast(bright, "#f4f6f9") >= 4.5 && contrast(on, accent) >= 4.2, color);
+  }
+  assert.equal(accentCss("blue"), "");
+  assert.equal(accentCss(undefined), "");
+});
+
 test("unsafe addresses are refused", async () => {
   const { calls, send } = background({ server: mdm() });
   for (const url of ["javascript:alert(1)", "file:///etc/passwd", "blob:https://a/1", ""]) {

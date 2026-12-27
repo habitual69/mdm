@@ -94,6 +94,32 @@ chrome.storage.onChanged.addListener((changes, area) => {
   }
 });
 
+// --- The accent colour of the app ----------------------------------------------
+
+let accent = "#e8934a";
+const accentReady = chrome.storage.local
+  .get("accent")
+  .then((saved) => void (accent = saved.accent || accent))
+  .catch(() => {});
+
+async function getConfig() {
+  const res = await mdmFetch("/api/config");
+  if (!res.ok) return null;
+  const config = await res.json();
+  if (config.accent_color !== accent && Mdm.accentCss(config.accent_color)) {
+    accent = config.accent_color;
+    await chrome.storage.local.set({ accent });
+  }
+  return config;
+}
+
+/// The last known one when the app does not answer at once.
+async function currentAccent() {
+  await accentReady;
+  await Promise.race([getConfig().catch(() => {}), new Promise((done) => setTimeout(done, 500))]);
+  return accent;
+}
+
 // --- What a link leads to ------------------------------------------------------
 
 function nameFromDisposition(header) {
@@ -210,8 +236,8 @@ async function openDialogWindow(payload, windowId) {
 const STYLES = ["content.css", "dialog.css"];
 async function getStyle(file) {
   if (!STYLES.includes(file)) return { ok: false };
-  const res = await fetch(chrome.runtime.getURL(file));
-  return { ok: true, css: await res.text() };
+  const [res, color] = await Promise.all([fetch(chrome.runtime.getURL(file)), currentAccent()]);
+  return { ok: true, css: (await res.text()) + Mdm.accentCss(color) };
 }
 
 // --- Browser downloads -----------------------------------------------------------
@@ -467,7 +493,7 @@ chrome.webRequest.onHeadersReceived.addListener(
 function updateBadge(tabId, count) {
   if (count > 0) {
     chrome.action.setBadgeText({ tabId, text: String(count) }).catch(() => {}); // tab may be gone
-    chrome.action.setBadgeBackgroundColor({ tabId, color: "#e8934a" }).catch(() => {});
+    accentReady.then(() => chrome.action.setBadgeBackgroundColor({ tabId, color: accent })).catch(() => {});
   } else {
     chrome.action.setBadgeText({ tabId, text: "" }).catch(() => {});
   }
@@ -846,10 +872,9 @@ const PAGE_ACTIONS = {
   },
   CHECK_STATUS: () => checkMdmHealth(),
   GET_CONFIG: async () => {
-    const res = await mdmFetch("/api/config");
-    if (!res.ok) return { ok: false };
+    const config = await getConfig();
     // The rest of the configuration is no business of a web page.
-    return { ok: true, config: { output_dir: (await res.json()).output_dir } };
+    return config ? { ok: true, config: { output_dir: config.output_dir } } : { ok: false };
   },
   GET_STYLE: (req) => getStyle(req.file),
 };
@@ -857,6 +882,7 @@ const PAGE_ACTIONS = {
 // Only for the extension's own popup and dialog.
 const EXTENSION_ACTIONS = {
   OPEN_APP: () => openApp(),
+  GET_ACCENT: async () => ({ ok: true, accent: await currentAccent() }),
   GET_TAB_MEDIA: async (req) => {
     await mediaReady;
     return { ok: true, items: [...(tabMedia.get(req.tabId)?.values() || [])] };

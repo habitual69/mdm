@@ -2,8 +2,8 @@
   "manifest_version": 3,
   "name": "mDm — Media Download Manager",
   "short_name": "mDm",
-  "version": "0.2.0",
-  "version_name": "0.2.0",
+  "version": "0.2.1",
+  "version_name": "0.2.1",
   "minimum_chrome_version": "116",
   "description": "Send videos, music and files from any page to the mDm app on this computer.",
   "icons": {

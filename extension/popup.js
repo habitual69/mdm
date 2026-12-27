@@ -251,6 +251,7 @@ $("settings-form").addEventListener("submit", async (e) => {
 // --- Start -----------------------------------------------------------------------------------
 
 async function start() {
+  Mdm.useAccent(document);
   $("mascot").append(Mdm.mascot(document));
   const manifest = chrome.runtime.getManifest();
   $("version").textContent = `v${manifest.version_name || manifest.version}`;

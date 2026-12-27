@@ -7,7 +7,7 @@
   --line: rgba(255, 255, 255, 0.16);
   --text: #e8ebf1;
   --muted: #a7b0bf;
-  --accent: #e8934a;
+  --accent-on-dark: #e8934a;
   --out: cubic-bezier(0.2, 0.9, 0.25, 1);
   color-scheme: dark;
 }
@@ -54,7 +54,7 @@ button {
 }
 
 button:focus-visible {
-  outline: 2px solid var(--accent);
+  outline: 2px solid var(--accent-on-dark);
   outline-offset: -2px;
 }
 
@@ -81,7 +81,7 @@ button:focus-visible {
 
 .bar:hover,
 .bar.open {
-  border-color: var(--accent);
+  border-color: var(--accent-on-dark);
 }
 
 .bar.dragging,
@@ -204,7 +204,7 @@ button:focus-visible {
 }
 
 .item:hover .mdm-icon {
-  color: var(--accent);
+  color: var(--accent-on-dark);
 }
 
 hr {
@@ -240,7 +240,7 @@ hr {
 .toast .mdm-icon {
   width: 18px;
   height: 18px;
-  color: var(--accent);
+  color: var(--accent-on-dark);
 }
 
 .toast.good .mdm-icon {
